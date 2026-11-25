@@ -108,6 +108,12 @@ struct FileImportOptions
   /// test artboard deferral.
   bool testing_deferDefaultArtboard = false;
 #endif
+  /// The Rive Cloud endpoint this file's scripts reach, from
+  /// scriptnet::addCloudEndpoint; the file releases it when it goes. 0 sends
+  /// them to the host's endpoint (scriptnet::setCloudEndpoint). After the
+  /// flags, which pack together, so the options stay within the 16 bytes the
+  /// command queue copies.
+  uint64_t cloudEndpoint = 0;
 };
 
 #ifdef WITH_RIVE_TOOLS
@@ -302,6 +308,12 @@ public:
   std::unique_ptr<ArtboardInstance> artboardDefault() const;
   std::unique_ptr<ArtboardInstance> artboardAt(size_t index) const;
   std::unique_ptr<ArtboardInstance> artboardNamed(std::string name) const;
+  /// An instance of source, one of this file's artboards, for content that
+  /// embeds it (a script's root of a file it decoded): no watermark.
+  std::unique_ptr<ArtboardInstance> embeddedArtboard(Artboard* source) const
+  {
+    return instanceArtboard(source);
+  }
   rcp<BindableArtboard> bindableArtboardNamed(std::string name) const;
   rcp<BindableArtboard> bindableArtboardDefault() const;
   rcp<BindableArtboard> internalBindableArtboardFromArtboard(Artboard*) const;
@@ -469,6 +481,8 @@ public:
   bool hasVM() { return m_scriptingVM != nullptr; }
 #endif
 #endif
+  /// The Rive Cloud endpoint this file's scripts reach; 0 is the host's.
+  uint64_t cloudEndpoint() const { return m_cloudEndpoint; }
 
   DataResolver* dataResolver()
   {
@@ -658,6 +672,8 @@ private:
   /// FileImportOptions::deferDecoding, for file level view model instances,
   /// as this file was imported.
   bool m_deferViewModelInstances = false;
+  // FileImportOptions::cloudEndpoint, owned by this file.
+  uint64_t m_cloudEndpoint = 0;
   DeferredViewModelInstanceStats m_deferredViewModelInstanceStats;
   /// Skims the values of the file level [instance] just read and defers
   /// them when it can. Returns whether it did.
@@ -695,7 +711,10 @@ private:
   /// reference to instances created by users.
   std::vector<rcp<ViewModelInstance>> m_ViewModelInstances;
 
-  mutable std::vector<rcp<ViewModelRuntime>> m_viewModelRuntimes;
+  /// One runtime per view model, made on its first lookup. Lookups return raw
+  /// pointers, so the file keeps the runtimes until it is destroyed.
+  mutable std::unordered_map<const ViewModel*, rcp<ViewModelRuntime>>
+      m_viewModelRuntimes;
   std::vector<DataEnum*> m_Enums;
 
   Factory* m_factory;
@@ -792,7 +811,7 @@ private:
       std::vector<const ViewModel*>& creating,
       size_t& budget) const;
 
-  rcp<ViewModelRuntime> createViewModelRuntime(ViewModel* viewModel) const;
+  ViewModelRuntime* viewModelRuntime(ViewModel* viewModel) const;
 
   uint32_t findViewModelId(ViewModel* search) const;
 #ifdef WITH_RIVE_TOOLS

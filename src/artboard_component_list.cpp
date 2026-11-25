@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include "rive/animation/keyframe_interpolator.hpp"
 #include "rive/artboard_component_list.hpp"
 #include "rive/animation/state_machine_instance.hpp"
@@ -13,6 +15,7 @@
 #include "rive/constraints/scrolling/scroll_constraint.hpp"
 #include "rive/data_bind/data_bind.hpp"
 #include "rive/data_bind/data_context.hpp"
+#include "rive/data_bind/host_data_context_consumer.hpp"
 #include "rive/math/bitwise.hpp"
 #include "rive/data_bind_flags.hpp"
 #include "rive/generated/viewmodel/viewmodel_instance_number_base.hpp"
@@ -368,9 +371,14 @@ void ArtboardComponentList::updateLayoutBounds(bool animate)
   // report their size.
   const bool hasVirtualWindow = virtualizationEnabled() &&
                                 m_windowVisibleCount > 0;
+  // Collapsed (under a layout whose display is none), every row measures
+  // at no size. Those aren't the rows' sizes: written into the table, they
+  // would lay the virtualizer's window out with no height when the list
+  // shows again.
+  const bool reportsSizes = !isCollapsed();
   forEachRealized([&](int i, ArtboardInstance* artboard) {
     artboard->updateLayoutBounds(animate);
-    if (!hasVirtualWindow || isWithinVisibleWindow(i))
+    if (reportsSizes && (!hasVirtualWindow || isWithinVisibleWindow(i)))
     {
       auto bounds = artboard->layoutBounds();
       setItemSize(Vec2D(bounds.width(), bounds.height()), i);
@@ -659,6 +667,7 @@ void ArtboardComponentList::ensureListScopeFocusNode(
   {
     m_listScopeFocusNode = FocusNode::makeStructuralScope();
     m_listScopeFocusNode->name("ArtboardComponentListScope");
+    m_listScopeFocusNode->setFocusable(&m_focusScope);
   }
   // Only called from the full build pass (buildFocusTreeVisit), which is
   // the ordering authority: always re-append so the scope sits at the
@@ -691,6 +700,8 @@ void ArtboardComponentList::removeListScopeFocusNode()
   {
     m_listScopeFocusNode->manager()->removeChild(m_listScopeFocusNode);
   }
+  // The node can outlive the list in a manager's hands.
+  m_listScopeFocusNode->clearFocusable();
   m_listScopeFocusNode.reset();
 }
 
@@ -702,35 +713,6 @@ rcp<FocusNode> ArtboardComponentList::makeListRowFocusNode() const
   auto node = FocusNode::makeStructuralScope();
   node->name("ArtboardComponentListRow");
   return node;
-}
-
-void ArtboardComponentList::reparentListRowsInScope(FocusManager* fm)
-{
-  if (fm == nullptr || m_listScopeFocusNode == nullptr)
-  {
-    return;
-  }
-  for (size_t i = 0; i < m_listRowFocusNodes.size(); i++)
-  {
-    rcp<FocusNode> row = m_listRowFocusNodes[i];
-    if (row == nullptr)
-    {
-      continue;
-    }
-    if (row->parent() != nullptr)
-    {
-      row->removeFromParent();
-    }
-  }
-  for (size_t i = 0; i < m_listRowFocusNodes.size(); i++)
-  {
-    rcp<FocusNode> row = m_listRowFocusNodes[i];
-    if (row == nullptr)
-    {
-      continue;
-    }
-    fm->addChild(m_listScopeFocusNode, row, i);
-  }
 }
 
 namespace
@@ -784,6 +766,176 @@ bool artboardHasFocusContent(Artboard* artboard)
 }
 } // namespace
 
+namespace
+{
+// artboardHasFocusContent for an artboard that isn't instanced: the same
+// answer read from what it is made of, as its hosts have mounted nothing.
+bool sourceArtboardMayHoldFocus(Artboard* artboard, int depth = 0)
+{
+  if (artboard == nullptr)
+  {
+    return false;
+  }
+  if (artboard->rootFocusDataCount() > 0 ||
+      !artboard->artboardComponentLists().empty())
+  {
+    return true;
+  }
+  for (auto* host : artboard->nestedArtboards())
+  {
+    if (host == nullptr)
+    {
+      continue;
+    }
+    // Past a few levels (or around a cycle) assume it may.
+    if (host->isArtboardDataBound() || depth >= 8 ||
+        sourceArtboardMayHoldFocus(host->sourceArtboard(), depth + 1))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
+bool ArtboardComponentList::artboardMayHoldFocus(Artboard* source)
+{
+  for (const auto& entry : m_artboardFocusContent)
+  {
+    if (entry.first == source)
+    {
+      return entry.second;
+    }
+  }
+  bool may = sourceArtboardMayHoldFocus(source);
+  m_artboardFocusContent.emplace_back(source, may);
+  return may;
+}
+
+bool ArtboardComponentList::revealFocusRow(FocusNode* row, bool begin)
+{
+  const size_t count = std::min(m_listRowFocusNodes.size(), m_listItems.size());
+  // A walk asks about rows in order, so the row is usually next to the last
+  // one asked about.
+  size_t index = count;
+  for (size_t candidate :
+       {m_revealRowHint + 1, m_revealRowHint - 1, m_revealRowHint})
+  {
+    if (candidate < count && m_listRowFocusNodes[candidate].get() == row)
+    {
+      index = candidate;
+      break;
+    }
+  }
+  for (size_t i = 0; index == count && i < count; i++)
+  {
+    if (m_listRowFocusNodes[i].get() == row)
+    {
+      index = i;
+    }
+  }
+  if (index == count)
+  {
+    return false;
+  }
+  m_revealRowHint = index;
+  if (artboardInstance((int)index) != nullptr || !virtualizationEnabled())
+  {
+    return false;
+  }
+  Artboard* source = findArtboard(m_listItems[index]);
+  // A row the list will never build, or whose artboard has nothing to
+  // focus, is not worth waiting for.
+  if (source == nullptr || refusesNestedRow(source) ||
+      !artboardMayHoldFocus(source))
+  {
+    return false;
+  }
+  // Nor is one in a list that isn't shown: a stop built in it would not be
+  // eligible, so traversal passes the whole list as it does those.
+  if (!FocusData::shownForFocusTraversal(this))
+  {
+    return false;
+  }
+  auto* scroll = scrollConstraint();
+  // Where the item sits in the viewport with the scroll at zero: across the
+  // virtualized axis the content's own layout position counts too, as it
+  // does for the columns the scroll builds (constrainVirtualized).
+  Vec2D start = scroll->virtualItemPosition(this, (int)index);
+  if (scroll->virtualAxisIsColumn())
+  {
+    start.x += scroll->content()->layoutX();
+  }
+  else
+  {
+    start.y += scroll->content()->layoutY();
+  }
+  const Vec2D size = itemSize((int)index);
+  const Vec2D current(
+      scroll->effectiveScrollOffsetX(),
+      scroll->effectiveScrollOffsetY());
+  const bool scrollsX = scroll->constrainsHorizontal();
+  const bool scrollsY = scroll->constrainsVertical();
+  const float viewportX = scroll->viewportWidth();
+  const float viewportY = scroll->viewportHeight();
+  // Nor one the scroll can't bring in: a grid scrolled along its rows only
+  // leaves the columns outside its viewport unbuilt wherever it scrolls. An
+  // axis the scroll doesn't move isn't displaced by its offset.
+  if ((!scrollsX && (start.x >= viewportX || start.x + size.x <= 0.0f)) ||
+      (!scrollsY && (start.y >= viewportY || start.y + size.y <= 0.0f)))
+  {
+    return false;
+  }
+  if (!begin)
+  {
+    return true;
+  }
+  // Scroll just far enough to bring the item inside the viewport, which
+  // realizes it. The focus it then takes scrolls it into view exactly, and
+  // any scroll views further out with it (FocusData::scrollIntoView).
+  Vec2D target = current;
+  if (scrollsX)
+  {
+    if (start.x + target.x < 0.0f || size.x > viewportX)
+    {
+      target.x = -start.x;
+    }
+    else if (start.x + size.x + target.x > viewportX)
+    {
+      target.x = viewportX - start.x - size.x;
+    }
+  }
+  if (scrollsY)
+  {
+    if (start.y + target.y < 0.0f || size.y > viewportY)
+    {
+      target.y = -start.y;
+    }
+    else if (start.y + size.y + target.y > viewportY)
+    {
+      target.y = viewportY - start.y - size.y;
+    }
+  }
+  if (target != current)
+  {
+    const Vec2D snapped = scroll->nearestSnapOffsetInDirection(current, target);
+    scroll->scrollToPosition(snapped.x, snapped.y);
+  }
+  return true;
+}
+
+Artboard* ArtboardComponentListFocusScope::focusableArtboard() const
+{
+  return m_list->artboard();
+}
+
+bool ArtboardComponentListFocusScope::revealFocusChild(
+    FocusNode* child,
+    bool begin)
+{
+  return m_list->revealFocusRow(child, begin);
+}
+
 bool ArtboardComponentList::listItemNeedsBuildUnderRow(
     FocusManager* parentFM,
     ArtboardInstance* inst,
@@ -796,6 +948,14 @@ bool ArtboardComponentList::listItemNeedsBuildUnderRow(
   if (inst->focusManager() != parentFM)
   {
     return true;
+  }
+  // A deferred tree hasn't been built since its manager was wired, so what
+  // the row holds says nothing about it: an earlier build can leave a
+  // data-bound host's persistent scope there, which cleanupFocusTree doesn't
+  // remove.
+  if (inst->focusTreeDeferred())
+  {
+    return artboardHasFocusContent(inst);
   }
   // If the artboard has focus content but the row is empty, that content is
   // attached outside the row (setExternalFocusManager builds at the manager
@@ -827,8 +987,8 @@ void ArtboardComponentList::syncListRowNodesWithList(FocusManager* fm)
   if (fm != nullptr && listRowNodesInPlace())
   {
     // The list hasn't changed and its rows already sit under the scope in
-    // order, so matching them to the list (O(n^2)) and re-parenting them
-    // would rebuild the same tree. This runs whenever a virtualized list
+    // order, so matching them to the list and re-parenting them would
+    // rebuild the same tree. This runs whenever a virtualized list
     // realizes rows, so only the realized rows' focus trees get work.
     buildListRowFocusTrees(fm);
     return;
@@ -837,6 +997,28 @@ void ArtboardComponentList::syncListRowNodesWithList(FocusManager* fm)
   std::vector<rcp<FocusNode>> rowCopy = m_listRowFocusNodes;
   syncListRowNodesWithList(fm, listCopy, rowCopy);
 }
+
+namespace
+{
+// A list item and where it sits in the stretch of the list being matched.
+struct FocusRowEntry
+{
+  uintptr_t item;
+  uint32_t index;
+};
+
+// By item, then by place, so an item's showings stay in list order.
+int compareFocusRows(const void* a, const void* b)
+{
+  const auto* left = static_cast<const FocusRowEntry*>(a);
+  const auto* right = static_cast<const FocusRowEntry*>(b);
+  if (left->item != right->item)
+  {
+    return left->item < right->item ? -1 : 1;
+  }
+  return left->index < right->index ? -1 : left->index > right->index;
+}
+} // namespace
 
 void ArtboardComponentList::syncListRowNodesWithList(
     FocusManager* fm,
@@ -847,77 +1029,169 @@ void ArtboardComponentList::syncListRowNodesWithList(
   {
     return;
   }
-  const int n = static_cast<int>(m_listItems.size());
-  if (n == 0)
+  // Each item of the new list takes the row its item had, and an item shown
+  // more than once takes one row per showing; the rows nothing takes leave
+  // the scope. Only the first `previousCount` previous items had a row.
+  const size_t count = m_listItems.size();
+  const size_t previousCount = std::min(
+      previousListItems.size(),
+      previousRowNodes.size());
+
+  // Most changes leave both ends of the list alone (an append, a prepend, an
+  // insert, a removal), so the rows at the ends are matched by walking in
+  // from each: linear, and nothing to allocate. Only what lies between needs
+  // looking up.
+  const size_t ends = std::min(count, previousCount);
+  size_t prefix = 0;
+  while (prefix < ends && m_listItems[prefix] == previousListItems[prefix])
   {
-    // The rows leave the scope with their items, as they do below for the
-    // items a non-empty list drops. Clearing only our references left them
-    // under the scope, so every list emptied and refilled grew it.
-    for (const auto& row : previousRowNodes)
+    prefix++;
+  }
+  size_t suffix = 0;
+  while (suffix < ends - prefix &&
+         m_listItems[count - 1 - suffix] ==
+             previousListItems[previousCount - 1 - suffix])
+  {
+    suffix++;
+  }
+  const size_t middle = count - prefix - suffix;
+  const size_t previousMiddle = previousCount - prefix - suffix;
+#ifdef TESTING
+  sm_focusRowCompares += prefix + suffix;
+#endif
+
+  // `previousRowNodes` is a copy, so the rows can be written where they
+  // live. A row already in its place is left alone rather than reassigned:
+  // for an append that is every row there was.
+  m_listRowFocusNodes.resize(count);
+  auto place = [this](size_t index, const rcp<FocusNode>& row) {
+    if (m_listRowFocusNodes[index] != row)
     {
-      if (row != nullptr && row->manager() != nullptr)
-      {
-        row->manager()->removeChild(row);
-      }
+      m_listRowFocusNodes[index] = row;
     }
-    m_listRowFocusNodes.clear();
-    return;
+  };
+  for (size_t i = 0; i < prefix; i++)
+  {
+    place(i, previousRowNodes[i]);
+  }
+  for (size_t i = 0; i < suffix; i++)
+  {
+    place(count - 1 - i, previousRowNodes[previousCount - 1 - i]);
+  }
+  for (size_t i = 0; i < middle; i++)
+  {
+    m_listRowFocusNodes[prefix + i] = nullptr;
   }
 
-  std::vector<rcp<FocusNode>> newRows(static_cast<size_t>(n), nullptr);
-  std::vector<rcp<FocusNode>> pr = previousRowNodes;
-  for (int j = 0; j < n; j++)
+  if (middle != 0 && previousMiddle != 0)
   {
-    for (int k = 0; k < static_cast<int>(previousListItems.size()) &&
-                    k < static_cast<int>(pr.size());
-         k++)
+    if (previousMiddle <= 64)
     {
-      if (m_listItems[static_cast<size_t>(j)] ==
-          previousListItems[static_cast<size_t>(k)])
+      // A swap, a short move, a few rows replaced: scan the few previous
+      // rows for each item, with a bit per row already taken.
+      uint64_t taken = 0;
+      for (size_t i = 0; i < middle; i++)
       {
-        newRows[static_cast<size_t>(j)] = pr[static_cast<size_t>(k)];
-        pr[static_cast<size_t>(k)] = nullptr;
-        break;
+        const auto& item = m_listItems[prefix + i];
+        for (size_t k = 0; k < previousMiddle; k++)
+        {
+#ifdef TESTING
+          sm_focusRowCompares++;
+#endif
+          if ((taken & (uint64_t(1) << k)) == 0 &&
+              previousListItems[prefix + k] == item)
+          {
+            taken |= uint64_t(1) << k;
+            m_listRowFocusNodes[prefix + i] = previousRowNodes[prefix + k];
+            break;
+          }
+        }
+      }
+    }
+    else
+    {
+      // A long stretch reordered or replaced. Sort both stretches by item
+      // and walk them together, which pairs an item's showings off in list
+      // order as the scan above does. The one allocation of the sync.
+      std::vector<FocusRowEntry> entries;
+      entries.reserve(previousMiddle + middle);
+      for (size_t k = 0; k < previousMiddle; k++)
+      {
+        entries.push_back(
+            {(uintptr_t)previousListItems[prefix + k].get(), (uint32_t)k});
+      }
+      for (size_t i = 0; i < middle; i++)
+      {
+        entries.push_back(
+            {(uintptr_t)m_listItems[prefix + i].get(), (uint32_t)i});
+      }
+      FocusRowEntry* previous = entries.data();
+      FocusRowEntry* const previousEnd = previous + previousMiddle;
+      FocusRowEntry* current = previousEnd;
+      FocusRowEntry* const currentEnd = current + middle;
+      // qsort rather than std::sort: a sort instantiated for these entries
+      // is some 6 KB of code for a path few lists take.
+      qsort(previous, previousMiddle, sizeof(FocusRowEntry), compareFocusRows);
+      qsort(current, middle, sizeof(FocusRowEntry), compareFocusRows);
+      while (previous != previousEnd && current != currentEnd)
+      {
+        if (previous->item == current->item)
+        {
+          m_listRowFocusNodes[prefix + current->index] = previousRowNodes
+              [prefix + previous->index];
+          ++previous;
+          ++current;
+        }
+        else if (previous->item < current->item)
+        {
+          ++previous;
+        }
+        else
+        {
+          ++current;
+        }
       }
     }
   }
-  for (int k = 0; k < static_cast<int>(pr.size()) &&
-                  k < static_cast<int>(previousListItems.size());
-       k++)
+  for (size_t i = 0; i < middle; i++)
   {
-    rcp<FocusNode> unmapped = pr[static_cast<size_t>(k)];
-    if (unmapped == nullptr)
-    {
-      continue;
-    }
-    bool inNew = false;
-    for (int j = 0; j < n; j++)
-    {
-      if (m_listItems[static_cast<size_t>(j)] ==
-          previousListItems[static_cast<size_t>(k)])
-      {
-        inNew = true;
-        break;
-      }
-    }
-    if (!inNew)
-    {
-      if (unmapped->manager() != nullptr)
-      {
-        unmapped->manager()->removeChild(unmapped);
-      }
-    }
-  }
-  m_listRowFocusNodes = std::move(newRows);
-  for (int i = 0; i < n; i++)
-  {
-    rcp<FocusNode>& row = m_listRowFocusNodes[static_cast<size_t>(i)];
+    rcp<FocusNode>& row = m_listRowFocusNodes[prefix + i];
     if (row == nullptr)
     {
       row = makeListRowFocusNode();
     }
   }
-  reparentListRowsInScope(fm);
+
+  // When the scope still holds the previous rows in order, the rows at the
+  // ends are already where they belong: only the stretch between is
+  // replaced, and the manager keeps the rows that return in it attached.
+  // Otherwise (the first sync, or rows that fell out of step while there was
+  // no manager) every child is replaced, which also drops what isn't a row.
+  const auto& children = m_listScopeFocusNode->children();
+  bool inPlace = previousRowNodes.size() == previousCount &&
+                 children.size() == previousCount;
+  for (size_t i = 0; inPlace && i < previousCount; i++)
+  {
+    inPlace = children[i] == previousRowNodes[i];
+  }
+  if (inPlace)
+  {
+    fm->replaceChildren(
+        m_listScopeFocusNode,
+        prefix,
+        previousMiddle,
+        m_listRowFocusNodes.data() + prefix,
+        middle);
+  }
+  else
+  {
+    fm->replaceChildren(
+        m_listScopeFocusNode,
+        0,
+        children.size(),
+        m_listRowFocusNodes.data(),
+        count);
+  }
   buildListRowFocusTrees(fm);
 }
 
@@ -956,28 +1230,28 @@ void ArtboardComponentList::buildListRowFocusTrees(FocusManager* fm)
     }
     // A row linked since it was last built has no tree yet (see
     // linkStateMachineToArtboard); this is its one build.
-    const bool deferred = inst->focusTreeDeferred();
     rcp<FocusNode> row = m_listRowFocusNodes[static_cast<size_t>(i)];
     if (row == nullptr)
     {
-      if (deferred)
+      if (inst->focusTreeDeferred())
       {
         inst->buildFocusTree(fm, nullptr);
       }
       continue;
     }
-    // Wire the item's state machine to the shared manager first:
-    // setExternalFocusManager rebuilds the item's focus tree at the manager
-    // root, so it must run before building under the row. Same "wire first,
-    // place last" ordering as buildFocusTreeVisit and updateArtboard.
+    // Wire the item's state machine to the shared manager first, without
+    // building: the tree is built once below, under the row or at the root.
+    // Same "wire first, place last" ordering as buildFocusTreeVisit and
+    // updateArtboard.
     auto* smi = stateMachineInstance(i);
     if (smi != nullptr && smi->focusManager() != fm)
     {
-      smi->setExternalFocusManager(fm);
+      smi->setExternalFocusManager(fm, /*buildTree=*/false);
     }
+    const bool deferred = inst->focusTreeDeferred();
     if (listItemNeedsBuildUnderRow(fm, inst, row))
     {
-      if (inst->focusManager() != nullptr)
+      if (inst->focusManager() != nullptr && !deferred)
       {
         inst->cleanupFocusTree();
       }
@@ -1505,8 +1779,9 @@ void ArtboardComponentList::hostedRowWoke(Artboard* artboard, uint32_t row)
 }
 
 #ifdef TESTING
-// Whether every artboard hosted under artboard by nested artboards is marked
-// quiet, so a change to one of them wakes the row (see markHostedQuiet).
+// Whether every artboard hosted under artboard by nested artboards, or
+// instanced for its components (Texts' global text styles), is marked quiet,
+// so a change to one of them wakes the row (see markHostedQuiet).
 static bool hostedMarkedQuiet(Artboard* artboard)
 {
   for (auto nestedArtboard : artboard->nestedArtboards())
@@ -1514,6 +1789,13 @@ static bool hostedMarkedQuiet(Artboard* artboard)
     auto instance = nestedArtboard->artboardInstance();
     if (instance != nullptr &&
         (instance->quietHostRow() != 0 || !hostedMarkedQuiet(instance)))
+    {
+      return false;
+    }
+  }
+  for (auto consumer : artboard->hostDataContextConsumers())
+  {
+    if (!consumer->instancesMarkedQuiet())
     {
       return false;
     }
@@ -1558,7 +1840,7 @@ void ArtboardComponentList::verifyQuietRows(
       }
       else
       {
-        auto dirt = Artboard::sm_dirtNotifications;
+        uint64_t dirt = Artboard::sm_dirtNotifications;
         auto updates = DataBindContainer::sm_dataBindUpdates;
         bool didWork = false;
         // A nested list's verifier runs inside this pass.
@@ -1767,6 +2049,7 @@ AABB ArtboardComponentList::layoutBoundsForNode(int index)
 
 #ifdef TESTING
 uint32_t ArtboardComponentList::sm_rowScans = 0;
+uint64_t ArtboardComponentList::sm_focusRowCompares = 0;
 #endif
 
 void ArtboardComponentList::placeInRow(size_t index, ArtboardInstance* artboard)
@@ -2399,24 +2682,40 @@ Vec2D ArtboardComponentList::artboardPosition(ArtboardInstance* artboard)
 bool ArtboardComponentList::worldToLocal(Vec2D world, Vec2D* local, int index)
 {
   assert(local != nullptr);
+  Vec2D list;
+  return artboardInstance(index) != nullptr && worldToList(world, &list) &&
+         listToLocal(list, local, index);
+}
+
+bool ArtboardComponentList::worldToList(Vec2D world, Vec2D* list)
+{
+  assert(list != nullptr);
+  // A virtualized list places its rows in its parent layout's space.
+  const WorldTransformComponent* space = this;
+  if (virtualizationEnabled())
+  {
+    space = parent()->as<LayoutComponent>();
+  }
+  Mat2D toList;
+  if (!space->worldTransform().invert(&toList))
+  {
+    // A 0 scale transform: nothing in the list can be reached.
+    return false;
+  }
+  *list = toList * world;
+  return true;
+}
+
+bool ArtboardComponentList::listToLocal(Vec2D list, Vec2D* local, int index)
+{
+  assert(local != nullptr);
   auto artboard = artboardInstance(index);
   if (artboard == nullptr)
   {
+    // Mounted artboard isn't ready.
     return false;
   }
-  Vec2D offset = artboardPosition(artboard);
-  auto transform = virtualizationEnabled()
-                       ? parent()->as<LayoutComponent>()->worldTransform()
-                       : worldTransform();
-  auto artboardTransform = transform * Mat2D::fromTranslate(offset.x, offset.y);
-  Mat2D toMountedArtboard;
-  if (!artboardTransform.invert(&toMountedArtboard))
-  {
-    return false;
-  }
-
-  *local = toMountedArtboard * world;
-
+  *local = list - artboardPosition(artboard);
   return true;
 }
 
@@ -2816,11 +3115,24 @@ void ArtboardComponentList::removeVirtualizable(int index)
     {
       // A pooled instance may be reused anywhere, so it keeps no cell.
       instanceItr->second->virtualGridCell(-1, -1);
+      // Nor its place in the focus tree: left under this item's focus row,
+      // its stops stay reachable while it is in the pool and, once it is
+      // reused, belong to another item until that item's row is built.
+      // Reuse builds the tree again under the new row, as it had to before.
+      instanceItr->second->cleanupFocusTree();
       PooledRow pooled;
       pooled.artboard = std::move(instanceItr->second);
       auto smItr = m_stateMachinesMap.find(listItem);
       if (smItr != m_stateMachinesMap.end())
       {
+        if (smItr->second != nullptr)
+        {
+          // The blur of a row that held focus, as for the pointer exits
+          // above: its listeners get no advance to run in, and reuse drops
+          // what is still queued.
+          smItr->second->applyQueuedFocusEvents();
+          smItr->second->applyPendingReports();
+        }
         pooled.stateMachine = std::move(smItr->second);
       }
       m_rowPool[artboard].push_back(std::move(pooled));

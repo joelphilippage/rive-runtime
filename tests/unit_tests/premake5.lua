@@ -44,6 +44,15 @@ for _, language in ipairs({ 'thai', 'lao', 'khmer', 'burmese', 'compressed' }) d
     -- Empty, like a bare command line flag, so 'options:' filters match.
     _OPTIONS['with_rive_text_dict_' .. language] = ''
 end
+-- So the runtime builds its script transport here too. Linux's is over our
+-- curl, which only the monorepo carries, so only it tests that one.
+_OPTIONS['with_rive_scriptnet'] = ''
+local scriptnetCurl = rive_target_os == 'linux'
+    and os.isfile(path.getabsolute('../../../rive_net/premake5_curl.lua'))
+if scriptnetCurl then
+    _OPTIONS['with_rive_scriptnet_curl'] = ''
+    defines({ 'WITH_RIVE_SCRIPTNET_CURL' })
+end
 dofile(path.join(path.getabsolute('../../'), 'premake5_v2.lua'))
 dofile(path.join(path.getabsolute('../../decoders/'), 'premake5_v2.lua'))
 
@@ -128,6 +137,10 @@ do
     do
         links({ 'dl', 'pthread' })
     end
+    filter({})
+    if scriptnetCurl then
+        rive_curl_links()
+    end
     -- Catch2 puts its own SIGSEGV handler over WAMR's for every test without
     -- chaining, and Linux raises guard page traps as SIGSEGV. On Windows its
     -- vectored handler goes in front of WAMR's and fails on any access
@@ -167,18 +180,22 @@ do
         files({
             'renderer/deferred_ore_canvas_order_test.mm',
             'renderer/ore_buffer_race_test.mm',
+            'renderer/ore_gl_deferred_link_test.mm',
             'renderer/ore_gl_sampler_units_test.mm',
             'renderer/ore_layout_intern_test.mm',
             'renderer/ore_layout_native_slots_test.mm',
+            'renderer/ore_metal_vertex_buffer_slots_test.mm',
             'renderer/ore_scratch_pass_objects_test.mm',
             'renderer/ore_split_stage_test.mm',
         })
         removefiles({
             'renderer/deferred_ore_canvas_order_test.cpp',
             'renderer/ore_buffer_race_test.cpp',
+            'renderer/ore_gl_deferred_link_test.cpp',
             'renderer/ore_gl_sampler_units_test.cpp',
             'renderer/ore_layout_intern_test.cpp',
             'renderer/ore_layout_native_slots_test.cpp',
+            'renderer/ore_metal_vertex_buffer_slots_test.cpp',
             'renderer/ore_scratch_pass_objects_test.cpp',
             'renderer/ore_split_stage_test.cpp',
         })
@@ -190,4 +207,27 @@ do
     end
 
     filter({})
+end
+
+-- Android's script transport needs a Java VM, which unit_tests cannot host
+-- beside the signal handlers its other tests count on. Its platform tests run
+-- in this binary, which starts one: see scriptnet_android/main.cpp.
+if rive_target_os == 'android' then
+    project('scriptnet_android_tests')
+    do
+        kind('ConsoleApp')
+        exceptionhandling('On')
+        defines({ 'SCRIPTNET_TESTS_HOST_ART' })
+        includedirs({ '../include', '../../include' })
+        files({
+            'scriptnet_android/main.cpp',
+            'runtime/scriptnet/net_provider_platform_test.cpp',
+        })
+        links({ 'rive', 'dl', 'log' })
+        filter({ 'toolset:not msc' })
+        do
+            linkoptions({ '-fprofile-instr-generate', '-fcoverage-mapping' })
+        end
+        filter({})
+    end
 end

@@ -204,6 +204,13 @@ OrderedLine::OrderedLine(
       case TextAlign::center:
         m_startX += (fullWidth - ellipsizedWidth) / 2.0f;
         break;
+      case TextAlign::justify:
+        // Never stretched: it sits where its paragraph starts.
+        if (paragraph.baseDirection() == TextDirection::rtl)
+        {
+          m_startX += fullWidth - ellipsizedWidth;
+        }
+        break;
       case TextAlign::left:
         break;
     }
@@ -251,7 +258,35 @@ OrderedLine::OrderedLine(
 
 bool OrderedLine::emptyLineCodePointIndex(uint32_t& outIndex) const
 {
-  if (!isEmpty() || m_startLogical == nullptr ||
+  if (!isEmpty())
+  {
+    return false;
+  }
+  if (startCodePointIndex(outIndex))
+  {
+    return true;
+  }
+  // Starting where a run ends, it sits at the glyph it ends before, or just
+  // past that run's last one.
+  if (m_endLogical != nullptr &&
+      m_endGlyphIndex < m_endLogical->textIndices.size())
+  {
+    outIndex = m_endLogical->textIndices[m_endGlyphIndex];
+    return true;
+  }
+  size_t count = m_startLogical == nullptr ? 0
+                                           : m_startLogical->textIndices.size();
+  if (count == 0)
+  {
+    return false;
+  }
+  outIndex = m_startLogical->textIndices[count - 1] + 1;
+  return true;
+}
+
+bool OrderedLine::startCodePointIndex(uint32_t& outIndex) const
+{
+  if (m_startLogical == nullptr ||
       m_startGlyphIndex >= m_startLogical->textIndices.size())
   {
     return false;
@@ -492,6 +527,35 @@ float OrderedLine::buildEllipsisRuns(
   return x + ellipsisWidth;
 }
 
+void OrderedLine::justify(Span<const Unichar> text, float width)
+{
+  uint32_t gaps = 0;
+  float lineWidth = 0.0f;
+  for (auto glyph : *this)
+  {
+    const GlyphRun* run = std::get<0>(glyph);
+    uint32_t glyphIndex = std::get<1>(glyph);
+    lineWidth += run->advances[glyphIndex];
+    uint32_t textIndex = run->textIndices[glyphIndex];
+    if (textIndex < text.size() && isWhiteSpace(text[textIndex]))
+    {
+      gaps++;
+    }
+  }
+  if (gaps == 0 || width <= lineWidth)
+  {
+    return;
+  }
+  m_text = text;
+  m_justifyGap = (width - lineWidth) / (float)gaps;
+  m_startX = 0.0f;
+}
+
+float OrderedLine::top() const
+{
+  return m_y - m_glyphLine->baseline + m_glyphLine->top;
+}
+
 float OrderedLine::bottom() const
 {
   return m_y - m_glyphLine->baseline + m_glyphLine->bottom;
@@ -500,6 +564,17 @@ float OrderedLine::bottom() const
 #ifdef TESTING
 uint64_t Font::sm_shapeCount = 0;
 #endif
+
+Font::InkExtents Font::glyphInkExtents(GlyphID glyph) const
+{
+  RawPath path = getPath(glyph);
+  if (path.empty())
+  {
+    return {};
+  }
+  AABB bounds = path.preciseBounds();
+  return {bounds.minY, bounds.maxY};
+}
 
 SimpleArray<Paragraph> Font::shapeText(
     Span<const Unichar> text,

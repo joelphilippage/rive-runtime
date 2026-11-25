@@ -18,6 +18,9 @@
 #include "rive/constraints/constraint.hpp"
 #include "rive/math/transform_components.hpp"
 #include "rive/shapes/path.hpp"
+#include "rive/scripted/decoded_file.hpp"
+#include "rive/scripted/scripted_node_bounds.hpp"
+#include "rive/scripted/scripted_read_tracker.hpp"
 
 #include <math.h>
 #include <stdio.h>
@@ -116,6 +119,16 @@ ScriptReffedArtboard::ScriptReffedArtboard(
   }
 #endif
 }
+
+ScriptReffedArtboard::ScriptReffedArtboard(
+    rcp<File> decodedFile,
+    DecodedRoot&& root)
+    : m_file(decodedFile.get())
+    , m_decodedFile(std::move(decodedFile))
+    , m_artboard(std::move(root.artboard))
+    , m_stateMachine(std::move(root.stateMachine))
+    , m_viewModelInstance(std::move(root.viewModel))
+{}
 
 ScriptReffedArtboard::~ScriptReffedArtboard()
 {
@@ -399,6 +412,14 @@ static int drawable_namecall(lua_State* L)
 bool ScriptedArtboard::advance(float seconds)
 {
   auto machine = stateMachine();
+  if (m_scriptReffedArtboard->decodedFile() != nullptr)
+  {
+    // A root, which no host frame advances: the per-frame entry point for a
+    // machine; without one, keep ticking while async work is pending.
+    return machine != nullptr ? machine->advanceAndApply(seconds)
+                              : artboard()->advance(seconds) ||
+                                    artboard()->hasPendingAsyncWork();
+  }
   if (machine)
   {
     // A scripted artboard's view models are advanced/reset by the host
@@ -570,9 +591,7 @@ static int artboard_namecall(lua_State* L)
         {
 
           auto scriptedViewModel = lua_torive<ScriptedViewModel>(L, 2);
-          return scriptedArtboard->instance(
-              L,
-              scriptedViewModel->viewModelInstance());
+          return scriptedArtboard->instance(L, scriptedViewModel);
         }
         return scriptedArtboard->instance(L, nullptr);
       }
@@ -683,10 +702,27 @@ int ScriptedArtboard::pushData(lua_State* L)
   return 1;
 }
 
-int ScriptedArtboard::instance(
-    lua_State* L,
-    rcp<ViewModelInstance> viewModelInstance)
+int ScriptedArtboard::instance(lua_State* L, ScriptedViewModel* viewModel)
 {
+  if (m_scriptReffedArtboard->decodedFile() != nullptr)
+  {
+    // Another root from the file, not a copy of this one's live state, made
+    // inside its userdata; nothing else is left to destroy if this errors.
+    auto* copy = lua_newrive<ScriptedArtboard>(
+        L,
+        L,
+        *m_scriptReffedArtboard,
+        viewModel);
+    if (copy->artboard() == nullptr)
+    {
+      luaL_error(L, "Could not instantiate artboard");
+    }
+    return 1;
+  }
+  rcp<ViewModelInstance> viewModelInstance = viewModel != nullptr
+                                                 ? viewModel
+                                                       ->viewModelInstance()
+                                                 : nullptr;
 #ifdef WITH_RIVE_EDITOR
   auto* context = ScriptingContext::from(L);
   auto artboardInstance = context ? context->instantiateArtboard(artboard())
@@ -715,29 +751,78 @@ int ScriptedArtboard::instance(
 
 int ScriptedArtboard::animation(lua_State* L, const char* animationName)
 {
-  if (artboard()->isInstance())
+  // Checked against the definitions; the instance is made inside the
+  // userdata, and keeps the artboard it plays.
+  if (artboard()->isInstance() && artboard()->animation(animationName))
   {
-
-    auto animation = static_cast<ArtboardInstance*>(artboard())
-                         ->animationNamed(animationName);
-    if (animation)
-    {
-      lua_newrive<ScriptedAnimation>(L, L, std::move(animation));
-      return 1;
-    }
+    lua_newrive<ScriptedAnimation>(L, L, m_scriptReffedArtboard, animationName);
+    return 1;
   }
   return 0;
 }
 
 ScriptedNode::ScriptedNode(
     rcp<ScriptReffedArtboard> artboard,
-    TransformComponent* component)
+    TransformComponent* component,
+    rcp<ScriptedObjectLease> lease)
     : m_artboard(artboard)
     , m_component(component)
+    , m_lease(std::move(lease))
 {}
+
+ScriptedNode::~ScriptedNode() = default;
+
+TransformComponent* ScriptedNode::component()
+{
+  if (m_lease != nullptr && !m_lease->alive())
+  {
+    // In no artboard: no children, no parent, no path, identity transforms.
+    static Node gone;
+    return &gone;
+  }
+  return m_component;
+}
+
+ScriptedNodeRef::~ScriptedNodeRef()
+{
+  if (m_nodeRef != 0)
+  {
+    lua_unref(m_state, m_nodeRef);
+  }
+}
+
+void ScriptedNodeRef::pushTarget(lua_State* L)
+{
+  auto node = target();
+  if (node == nullptr)
+  {
+    lua_pushnil(L);
+    return;
+  }
+  // A NodeRef's target is fixed for this value: a new target is a new
+  // NodeRef. So get() makes its node once.
+  if (m_nodeRef != 0)
+  {
+    rive_lua_pushRef(L, m_nodeRef);
+    return;
+  }
+  lua_newrive<ScriptedNode>(L, nullptr, node, m_lease);
+  m_nodeRef = lua_ref(L, -1);
+}
+
+TransformComponent* ScriptedNodeRef::target() const
+{
+  auto object = m_lease != nullptr ? m_lease->owner() : nullptr;
+  return object != nullptr ? object->nodeRefTarget(m_id) : nullptr;
+}
 
 const ShapePaint* ScriptedNode::shapePaint()
 {
+  if (m_lease != nullptr && !m_lease->alive())
+  {
+    // Both pointers lived in the scripted object's artboard.
+    return nullptr;
+  }
   if (m_shapePaint)
   {
     return m_shapePaint;
@@ -747,6 +832,42 @@ const ShapePaint* ScriptedNode::shapePaint()
     return m_component->as<ShapePaint>();
   }
   return nullptr;
+}
+
+// A node reached from another shares its artboard and its lease.
+static void pushRelatedNode(
+    lua_State* L,
+    ScriptedNode* from,
+    TransformComponent* component)
+{
+  lua_newrive<ScriptedNode>(L, from->artboard(), component, from->lease());
+}
+
+// Pushes a table of the container's children that are transforms.
+static void pushChildNodes(
+    lua_State* L,
+    ContainerComponent* container,
+    rcp<ScriptReffedArtboard> artboard,
+    rcp<ScriptedObjectLease> lease)
+{
+  // speculative pre-alloc the table
+  auto& children = container->children();
+  lua_createtable(L, (int)children.size(), 0);
+
+  int index = 1;
+  for (auto child : children)
+  {
+    if (child->is<TransformComponent>())
+    {
+      lua_newrive<ScriptedNode>(
+          L,
+          artboard,
+          child->as<TransformComponent>(),
+          lease);
+      // Set table[i] = value, pops the value
+      lua_rawseti(L, -2, index++);
+    }
+  }
 }
 
 // Direct field getters bypass the __index Lua frame. They are dispatched by
@@ -874,6 +995,42 @@ ScriptedArtboard::ScriptedArtboard(
     , m_dataContext(dataContext)
 {}
 
+ScriptedArtboard::ScriptedArtboard(
+    lua_State* L,
+    const rcp<File>& decodedFile,
+    const char* name,
+    size_t length)
+    : m_state(L)
+    , m_scriptReffedArtboard(make_rcp<ScriptReffedArtboard>(
+          decodedFile,
+          decodedRoot(*decodedFile, name, length)))
+{}
+
+static DecodedRoot decodedCopy(
+    ScriptReffedArtboard& like,
+    ScriptedViewModel* viewModel)
+{
+  auto* artboard = like.artboard();
+  if (artboard == nullptr)
+  {
+    return DecodedRoot();
+  }
+  return decodedRootLike(
+      *like.decodedFile(),
+      *static_cast<ArtboardInstance*>(artboard),
+      viewModel != nullptr ? viewModel->viewModelInstance() : nullptr);
+}
+
+ScriptedArtboard::ScriptedArtboard(
+    lua_State* L,
+    ScriptReffedArtboard& like,
+    ScriptedViewModel* viewModel)
+    : m_state(L)
+    , m_scriptReffedArtboard(make_rcp<ScriptReffedArtboard>(
+          like.decodedFile(),
+          decodedCopy(like, viewModel)))
+{}
+
 ScriptedArtboard::~ScriptedArtboard()
 {
   lua_unref(m_state, m_dataRef);
@@ -882,9 +1039,12 @@ ScriptedArtboard::~ScriptedArtboard()
 
 ScriptedAnimation::ScriptedAnimation(
     lua_State* L,
-    std::unique_ptr<LinearAnimationInstance> animation)
+    const rcp<ScriptReffedArtboard>& owner,
+    const char* name)
     : m_state(L)
-    , m_animation(std::move(animation))
+    , m_owner(owner)
+    , m_animation(static_cast<ArtboardInstance*>(owner->artboard())
+                      ->animationNamed(name))
 {}
 
 float ScriptedAnimation::duration()
@@ -930,44 +1090,43 @@ int ScriptedAnimation::setTime(std::string mode)
   return 0;
 }
 
+// The component a direct field read reaches, noted for the update reading
+// it.
+static TransformComponent* readTransform(void* udata)
+{
+  auto node = (ScriptedNode*)udata;
+  node->trackRead(ComponentDirt::Transform);
+  return node->component();
+}
+
 static void node_direct_x(void* udata, void* result)
 {
-  lua_userdatadirectfield_setnumber(
-      result,
-      ((ScriptedNode*)udata)->component()->x());
+  lua_userdatadirectfield_setnumber(result, readTransform(udata)->x());
 }
 
 static void node_direct_y(void* udata, void* result)
 {
-  lua_userdatadirectfield_setnumber(
-      result,
-      ((ScriptedNode*)udata)->component()->y());
+  lua_userdatadirectfield_setnumber(result, readTransform(udata)->y());
 }
 
 static void node_direct_rotation(void* udata, void* result)
 {
-  lua_userdatadirectfield_setnumber(
-      result,
-      ((ScriptedNode*)udata)->component()->rotation());
+  lua_userdatadirectfield_setnumber(result, readTransform(udata)->rotation());
 }
 
 static void node_direct_scaleX(void* udata, void* result)
 {
-  lua_userdatadirectfield_setnumber(
-      result,
-      ((ScriptedNode*)udata)->component()->scaleX());
+  lua_userdatadirectfield_setnumber(result, readTransform(udata)->scaleX());
 }
 
 static void node_direct_scaleY(void* udata, void* result)
 {
-  lua_userdatadirectfield_setnumber(
-      result,
-      ((ScriptedNode*)udata)->component()->scaleY());
+  lua_userdatadirectfield_setnumber(result, readTransform(udata)->scaleY());
 }
 
 static void node_direct_position(void* udata, void* result)
 {
-  auto component = ((ScriptedNode*)udata)->component();
+  auto component = readTransform(udata);
   lua_userdatadirectfield_setvector(
       result,
       component->x(),
@@ -982,7 +1141,7 @@ static void node_direct_position(void* udata, void* result)
 
 static void node_direct_scale(void* udata, void* result)
 {
-  auto component = ((ScriptedNode*)udata)->component();
+  auto component = readTransform(udata);
   lua_userdatadirectfield_setvector(
       result,
       component->scaleX(),
@@ -1009,6 +1168,7 @@ static int node_index(lua_State* L)
   switch (atom)
   {
     case (int)LuaAtoms::position:
+      scriptedNode->trackRead(ComponentDirt::Transform);
       rive_lua_pushvector2(
           L,
           scriptedNode->component()->x(),
@@ -1016,10 +1176,12 @@ static int node_index(lua_State* L)
       return 1;
 
     case (int)LuaAtoms::rotation:
+      scriptedNode->trackRead(ComponentDirt::Transform);
       lua_pushnumber(L, scriptedNode->component()->rotation());
       return 1;
 
     case (int)LuaAtoms::scale:
+      scriptedNode->trackRead(ComponentDirt::Transform);
       rive_lua_pushvector2(
           L,
           scriptedNode->component()->scaleX(),
@@ -1027,14 +1189,17 @@ static int node_index(lua_State* L)
       return 1;
 
     case (int)LuaAtoms::scaleX:
+      scriptedNode->trackRead(ComponentDirt::Transform);
       lua_pushnumber(L, scriptedNode->component()->scaleX());
       return 1;
 
     case (int)LuaAtoms::scaleY:
+      scriptedNode->trackRead(ComponentDirt::Transform);
       lua_pushnumber(L, scriptedNode->component()->scaleY());
       return 1;
 
     case (int)LuaAtoms::worldTransform:
+      scriptedNode->trackRead(ComponentDirt::WorldTransform);
       lua_newrive<ScriptedMat2D>(
           L,
           scriptedNode->component()->worldTransform());
@@ -1045,24 +1210,11 @@ static int node_index(lua_State* L)
       auto component = scriptedNode->component();
       if (component->is<ContainerComponent>())
       {
-        auto container = component->as<ContainerComponent>();
-        // speculative pre-alloc the table
-        auto& children = container->children();
-        lua_createtable(L, (int)children.size(), 0);
-
-        int index = 1;
-        for (auto child : children)
-        {
-          if (child->is<TransformComponent>())
-          {
-            lua_newrive<ScriptedNode>(
-                L,
-                scriptedNode->artboard(),
-                child->as<TransformComponent>());
-            // Set table[i] = value, pops the value
-            lua_rawseti(L, -2, index++);
-          }
-        }
+        pushChildNodes(
+            L,
+            component->as<ContainerComponent>(),
+            scriptedNode->artboard(),
+            scriptedNode->lease());
       }
       return 1;
     }
@@ -1072,15 +1224,19 @@ static int node_index(lua_State* L)
       auto parent = scriptedNode->component()->parent();
       if (parent != nullptr && parent->is<TransformComponent>())
       {
-        lua_newrive<ScriptedNode>(
-            L,
-            scriptedNode->artboard(),
-            parent->as<TransformComponent>());
+        pushRelatedNode(L, scriptedNode, parent->as<TransformComponent>());
       }
       else
       {
         lua_pushnil(L);
       }
+      return 1;
+    }
+
+    case (int)LuaAtoms::name:
+    {
+      const std::string& name = scriptedNode->component()->name();
+      lua_pushlstring(L, name.c_str(), name.size());
       return 1;
     }
     case (int)LuaAtoms::paint:
@@ -1101,9 +1257,11 @@ static int node_index(lua_State* L)
       switch (key[0])
       {
         case 'x':
+          scriptedNode->trackRead(ComponentDirt::Transform);
           lua_pushnumber(L, scriptedNode->component()->x());
           return 1;
         case 'y':
+          scriptedNode->trackRead(ComponentDirt::Transform);
           lua_pushnumber(L, scriptedNode->component()->y());
           return 1;
       }
@@ -1125,6 +1283,10 @@ static int node_newindex(lua_State* L)
 
   auto scriptedNode = lua_torive<ScriptedNode>(L, 1);
   auto component = scriptedNode->component();
+  if (!scriptedNode->takesWrite())
+  {
+    return 0;
+  }
   switch (atom)
   {
     case (int)LuaAtoms::position:
@@ -1167,8 +1329,18 @@ static int node_newindex(lua_State* L)
 
     case (int)LuaAtoms::worldTransform:
     {
+      const Mat2D& value = *(Mat2D*)lua_torive<ScriptedMat2D>(L, 3);
       Mat2D& transform = component->mutableWorldTransform();
-      transform = *(Mat2D*)lua_torive<ScriptedMat2D>(L, 3);
+      // Writing back the matrix it holds wakes nothing, so a script that
+      // writes what it read settles.
+      if (transform != value)
+      {
+        transform = value;
+        if (auto artboard = component->artboard())
+        {
+          artboard->scriptWroteWorldTransform(component);
+        }
+      }
       return 0;
     }
 
@@ -1217,6 +1389,10 @@ static int node_namecall(lua_State* L)
       case (int)LuaAtoms::decompose:
       {
         auto scriptedNode = lua_torive<ScriptedNode>(L, 1);
+        if (!scriptedNode->takesWrite())
+        {
+          return 0;
+        }
         auto component = scriptedNode->component();
         Mat2D world = getParentWorld(*component).invertOrIdentity() *
                       (*(Mat2D*)lua_torive<ScriptedMat2D>(L, 2));
@@ -1239,6 +1415,27 @@ static int node_namecall(lua_State* L)
         return 0;
       }
 
+      case (int)LuaAtoms::bounds:
+      case (int)LuaAtoms::worldBounds:
+      {
+        // The node's own box, a zero box for one with no size of its own,
+        // such as a group, a bone or an empty shape.
+        auto scriptedNode = lua_torive<ScriptedNode>(L, 1);
+        auto component = scriptedNode->component();
+        bool world = atom == (int)LuaAtoms::worldBounds;
+        scriptedNode->trackRead(ScriptedReadTracker::boundsDirt());
+        if (auto composer = ScriptedReadTracker::boundsComposer(component))
+        {
+          scriptedNode->trackRead(composer, ComponentDirt::Path);
+        }
+        AABB bounds = scriptedNodeBounds(
+            component->localBounds(),
+            world ? &component->worldTransform() : nullptr);
+        lua_pushvec2d(L, bounds.min());
+        lua_pushvec2d(L, bounds.max());
+        return 2;
+      }
+
       case (int)LuaAtoms::asPath:
       {
 
@@ -1246,7 +1443,9 @@ static int node_namecall(lua_State* L)
         auto component = scriptedNode->component();
         if (component->is<Path>())
         {
-          lua_newrive<ScriptedPathData>(L, &component->as<Path>()->rawPath());
+          auto path = component->as<Path>();
+          scriptedNode->trackRead(ScriptedReadTracker::pathDirt(path));
+          lua_newrive<ScriptedPathData>(L, &path->rawPath());
         }
         else
         {
@@ -1337,6 +1536,115 @@ static int animation_namecall(lua_State* L)
   return 0;
 }
 
+static int nodeRef_namecall(lua_State* L)
+{
+  int atom;
+  const char* str = lua_namecallatom(L, &atom);
+  if (str != nullptr && strcmp(str, "get") == 0)
+  {
+    lua_torive<ScriptedNodeRef>(L, 1)->pushTarget(L);
+    return 1;
+  }
+  luaL_error(
+      L,
+      "%s is not a valid method of %s",
+      str,
+      ScriptedNodeRef::luaName);
+  return 0;
+}
+
+static int artboard_view_index(lua_State* L)
+{
+  int atom;
+  const char* key = lua_tostringatom(L, 2, &atom);
+  if (!key)
+  {
+    luaL_typeerrorL(L, 2, lua_typename(L, LUA_TSTRING));
+    return 0;
+  }
+
+  auto view = lua_torive<ScriptedArtboardView>(L, 1);
+  auto artboard = view->artboard();
+  switch (atom)
+  {
+    // A size change reaches the artboard as path dirt, as its frame is
+    // rebuilt.
+    case (int)LuaAtoms::width:
+      view->trackRead(ComponentDirt::Path);
+      lua_pushnumber(L, artboard != nullptr ? artboard->width() : 0.0f);
+      return 1;
+    case (int)LuaAtoms::height:
+      view->trackRead(ComponentDirt::Path);
+      lua_pushnumber(L, artboard != nullptr ? artboard->height() : 0.0f);
+      return 1;
+    case (int)LuaAtoms::children:
+      if (artboard == nullptr)
+      {
+        lua_createtable(L, 0, 0);
+      }
+      else
+      {
+        pushChildNodes(L, artboard, nullptr, view->lease());
+      }
+      return 1;
+
+    default:
+      break;
+  }
+
+  luaL_error(
+      L,
+      "'%s' is not a valid index of %s",
+      key,
+      ScriptedArtboardView::luaName);
+  return 0;
+}
+
+static int artboard_view_namecall(lua_State* L)
+{
+  int atom;
+  const char* str = lua_namecallatom(L, &atom);
+  if (str != nullptr)
+  {
+    auto view = lua_torive<ScriptedArtboardView>(L, 1);
+    auto artboard = view->artboard();
+    switch (atom)
+    {
+      case (int)LuaAtoms::bounds:
+      {
+        view->trackRead(ComponentDirt::Path);
+        AABB bounds = artboard != nullptr ? artboard->bounds() : AABB();
+        lua_pushvec2d(L, bounds.min());
+        lua_pushvec2d(L, bounds.max());
+        return 2;
+      }
+      case (int)LuaAtoms::node:
+      {
+        const char* name = luaL_checkstring(L, 2);
+        // Names that were not exported are empty at runtime, so an empty
+        // name names nothing.
+        auto component = artboard == nullptr || name[0] == '\0'
+                             ? nullptr
+                             : artboard->find<TransformComponent>(name);
+        if (component == nullptr)
+        {
+          lua_pushnil(L);
+          return 1;
+        }
+        lua_newrive<ScriptedNode>(L, nullptr, component, view->lease());
+        return 1;
+      }
+    }
+  }
+
+  luaL_error(
+      L,
+      "%s is not a valid method of %s",
+      str,
+      ScriptedArtboardView::luaName);
+  return 0;
+}
+
 int luaopen_rive_artboards(lua_State* L)
 {
   lua_register_rive<ScriptedArtboard>(L);
@@ -1368,6 +1676,25 @@ int luaopen_rive_artboards(lua_State* L)
       ScriptedArtboard::luaTag,
       "frameOrigin",
       artboard_direct_frameOrigin);
+
+  lua_register_rive<ScriptedNodeRef>(L);
+
+  lua_pushcfunction(L, nodeRef_namecall, nullptr);
+  lua_setfield(L, -2, "__namecall");
+
+  lua_setreadonly(L, -1, true);
+  lua_pop(L, 1); // pop the metatable
+
+  lua_register_rive<ScriptedArtboardView>(L);
+
+  lua_pushcfunction(L, artboard_view_index, nullptr);
+  lua_setfield(L, -2, "__index");
+
+  lua_pushcfunction(L, artboard_view_namecall, nullptr);
+  lua_setfield(L, -2, "__namecall");
+
+  lua_setreadonly(L, -1, true);
+  lua_pop(L, 1); // pop the metatable
 
   lua_register_rive<ScriptedNode>(L);
 

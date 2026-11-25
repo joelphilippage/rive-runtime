@@ -695,6 +695,47 @@ uint32_t rive_web_artboard_drawable_properties(uint32_t vmHandle, uint32_t drawa
     return artboardDrawablePropertiesImpl(vm, drawable, out, outCount);
 }
 #endif
+uint32_t rive_web_artboard_node_ref(uint32_t vmHandle, uint32_t object, uint32_t id, uint32_t type_key)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    return artboardNodeRefImpl(vm, object, id, type_key);
+}
+uint32_t rive_web_artboard_node_live(uint32_t vmHandle, uint32_t node)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    return artboardNodeLiveImpl(vm, node);
+}
+uint32_t rive_web_artboard_host_artboard(uint32_t vmHandle, uint32_t object)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    return artboardHostArtboardImpl(vm, object);
+}
+uint32_t rive_web_artboard_host_node(uint32_t vmHandle, uint32_t object)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    return artboardHostNodeImpl(vm, object);
+}
+uint32_t rive_web_artboard_node_name(uint32_t vmHandle, uint32_t node, char* out, uint32_t outCount)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    return artboardNodeNameImpl(vm, node, out, outCount);
+}
+uint32_t rive_web_artboard_node_find(uint32_t vmHandle, uint32_t node, const char* name, uint32_t length)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    WasmStringArg nameUtf8(vm, name, length);
+    return artboardNodeFindImpl(vm, node, nameUtf8.data(), nameUtf8.size());
+}
+void rive_web_artboard_node_artboard_metrics(uint32_t vmHandle, uint32_t node, float* out, uint32_t outCount)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    artboardNodeArtboardMetricsImpl(vm, node, out, outCount);
+}
+void rive_web_artboard_node_bounds(uint32_t vmHandle, uint32_t node, uint32_t world, float* out, uint32_t outCount)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    artboardNodeBoundsImpl(vm, node, world, out, outCount);
+}
 uint32_t rive_web_audio_source(uint32_t vmHandle, uint32_t object, const char* name, uint32_t nameLength)
 {
     WasmScriptingVM* vm = vmFromHandle(vmHandle);
@@ -1401,6 +1442,11 @@ uint32_t rive_web_image_load(uint32_t vmHandle, const uint8_t* bytes, uint32_t b
     WasmScriptingVM* vm = vmFromHandle(vmHandle);
     return imageLoadImpl(vm, bytes, byteCount);
 }
+uint32_t rive_web_image_from_pixels(uint32_t vmHandle, uint32_t width, uint32_t height, const uint8_t* pixels, uint32_t byteCount)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    return imageFromPixelsImpl(vm, width, height, pixels, byteCount);
+}
 uint32_t rive_web_font_from_asset(uint32_t vmHandle, uint32_t object, const char* name, uint32_t length)
 {
     WasmScriptingVM* vm = vmFromHandle(vmHandle);
@@ -1501,6 +1547,13 @@ void rive_web_text_append(uint32_t vmHandle, uint32_t text, const char* chars, u
 }
 #endif
 #ifdef WITH_RIVE_TEXT
+void rive_web_text_set_marks(uint32_t vmHandle, uint32_t text, uint32_t highlight, uint32_t underline, uint32_t strikethrough)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    textSetMarksImpl(vm, text, highlight, underline, strikethrough);
+}
+#endif
+#ifdef WITH_RIVE_TEXT
 void rive_web_text_clear(uint32_t vmHandle, uint32_t text)
 {
     WasmScriptingVM* vm = vmFromHandle(vmHandle);
@@ -1519,6 +1572,13 @@ void rive_web_text_draw(uint32_t vmHandle, uint32_t text, uint32_t renderer, uin
 {
     WasmScriptingVM* vm = vmFromHandle(vmHandle);
     textDrawImpl(vm, text, renderer, paint);
+}
+#endif
+#ifdef WITH_RIVE_TEXT
+void rive_web_text_draw_lines(uint32_t vmHandle, uint32_t text, uint32_t renderer, uint32_t first, uint32_t last, uint32_t paint)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    textDrawLinesImpl(vm, text, renderer, first, last, paint);
 }
 #endif
 #ifdef WITH_RIVE_TEXT
@@ -1673,10 +1733,40 @@ void rive_web_net_fetch_cancel(uint32_t vmHandle, uint32_t token)
     WasmScriptingVM* vm = vmFromHandle(vmHandle);
     netFetchCancelImpl(vm, token);
 }
+uint32_t rive_web_net_body_read(uint32_t vmHandle, uint32_t token)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    return netBodyReadImpl(vm, token);
+}
+uint32_t rive_web_net_body_take(uint32_t vmHandle, uint32_t token, uint8_t* out, uint32_t outByteCount)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    return netBodyTakeImpl(vm, token, out, outByteCount);
+}
+uint32_t rive_web_net_body_blob(uint32_t vmHandle, uint32_t token)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    return netBodyBlobImpl(vm, token);
+}
+void rive_web_net_body_unwait(uint32_t vmHandle, uint32_t token)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    netBodyUnwaitImpl(vm, token);
+}
+void rive_web_net_body_cancel(uint32_t vmHandle, uint32_t token)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    netBodyCancelImpl(vm, token);
+}
 uint32_t rive_web_file_decode(uint32_t vmHandle, const uint8_t* bytes, uint32_t byteCount, uint32_t* statusOut, uint32_t statusCount)
 {
     WasmScriptingVM* vm = vmFromHandle(vmHandle);
     return fileDecodeImpl(vm, bytes, byteCount, statusOut, statusCount);
+}
+uint32_t rive_web_file_decode_blob(uint32_t vmHandle, uint32_t blob, uint32_t* statusOut, uint32_t statusCount)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    return fileDecodeBlobImpl(vm, blob, statusOut, statusCount);
 }
 void rive_web_file_release(uint32_t vmHandle, uint32_t file)
 {
@@ -1729,6 +1819,12 @@ uint32_t rive_web_file_bindable_identity(uint32_t vmHandle, uint32_t bindable)
 {
     WasmScriptingVM* vm = vmFromHandle(vmHandle);
     return fileBindableIdentityImpl(vm, bindable);
+}
+uint32_t rive_web_file_artboard(uint32_t vmHandle, uint32_t file, const char* name, uint32_t nameLength, uint32_t useDefault)
+{
+    WasmScriptingVM* vm = vmFromHandle(vmHandle);
+    WasmStringArg nameUtf8(vm, name, nameLength);
+    return fileArtboardImpl(vm, file, nameUtf8.data(), nameUtf8.size(), useDefault);
 }
 uint32_t rive_web_lanes_start(uint32_t vmHandle, uint32_t kind, uint32_t entry, const uint8_t* input, uint32_t inputByteCount, const uint32_t* holds, uint32_t holdCount)
 {
@@ -2093,6 +2189,14 @@ static void* const kRiveWebCalls[] = {
 #else
     nullptr,
 #endif
+    (void*)rive_web_artboard_node_ref,
+    (void*)rive_web_artboard_node_live,
+    (void*)rive_web_artboard_host_artboard,
+    (void*)rive_web_artboard_host_node,
+    (void*)rive_web_artboard_node_name,
+    (void*)rive_web_artboard_node_find,
+    (void*)rive_web_artboard_node_artboard_metrics,
+    (void*)rive_web_artboard_node_bounds,
     (void*)rive_web_audio_source,
     (void*)rive_web_audio_source_release,
     (void*)rive_web_audio_source_duration,
@@ -2236,6 +2340,7 @@ static void* const kRiveWebCalls[] = {
     (void*)rive_web_image_decode,
     (void*)rive_web_image_decode_cancel,
     (void*)rive_web_image_load,
+    (void*)rive_web_image_from_pixels,
     (void*)rive_web_font_from_asset,
 #ifdef WITH_RIVE_TEXT
     (void*)rive_web_font_decode,
@@ -2278,6 +2383,11 @@ static void* const kRiveWebCalls[] = {
     nullptr,
 #endif
 #ifdef WITH_RIVE_TEXT
+    (void*)rive_web_text_set_marks,
+#else
+    nullptr,
+#endif
+#ifdef WITH_RIVE_TEXT
     (void*)rive_web_text_clear,
 #else
     nullptr,
@@ -2289,6 +2399,11 @@ static void* const kRiveWebCalls[] = {
 #endif
 #ifdef WITH_RIVE_TEXT
     (void*)rive_web_text_draw,
+#else
+    nullptr,
+#endif
+#ifdef WITH_RIVE_TEXT
+    (void*)rive_web_text_draw_lines,
 #else
     nullptr,
 #endif
@@ -2351,7 +2466,13 @@ static void* const kRiveWebCalls[] = {
     (void*)rive_web_renderer_draw_image_mesh_instanced,
     (void*)rive_web_net_fetch,
     (void*)rive_web_net_fetch_cancel,
+    (void*)rive_web_net_body_read,
+    (void*)rive_web_net_body_take,
+    (void*)rive_web_net_body_blob,
+    (void*)rive_web_net_body_unwait,
+    (void*)rive_web_net_body_cancel,
     (void*)rive_web_file_decode,
+    (void*)rive_web_file_decode_blob,
     (void*)rive_web_file_release,
     (void*)rive_web_file_artboard_count,
     (void*)rive_web_file_artboard_name,
@@ -2362,6 +2483,7 @@ static void* const kRiveWebCalls[] = {
     (void*)rive_web_file_host_bindable,
     (void*)rive_web_file_bindable_equal,
     (void*)rive_web_file_bindable_identity,
+    (void*)rive_web_file_artboard,
     (void*)rive_web_lanes_start,
     (void*)rive_web_lanes_state,
     (void*)rive_web_lanes_failed,

@@ -28,8 +28,11 @@
 #include "rive/semantic/semantic_node.hpp"
 #include "rive/scripting_slots.hpp"
 
+#include <atomic>
 #include <memory>
+#include <optional>
 #include <queue>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -59,6 +62,7 @@ struct RasterPlan;
 struct CachedRaster;
 } // namespace offscreen
 class LayerMask;
+class ScriptedReadTracker;
 class LayerMaskProxyDrawable;
 enum class LayerMaskOp : uint8_t;
 class BitmapCache;
@@ -184,6 +188,14 @@ private:
 #endif
 
   unsigned int m_DirtDepth = 0;
+#ifdef WITH_RIVE_SCRIPTING
+  // Bumped before each component update, so a scripted update can tell a
+  // component update that came after what it read from one it saw.
+  uint64_t m_updateSerial = 0;
+  // What scripted objects' updates read from this artboard, made by the
+  // first one that reads anything.
+  std::unique_ptr<ScriptedReadTracker> m_readTracker;
+#endif
   Factory* m_Factory = nullptr;
   Drawable* m_FirstDrawable = nullptr;
   bool m_IsInstance = false;
@@ -234,6 +246,8 @@ private:
   const File* m_drawVisitorFile = nullptr;
   Artboard* parentArtboard() const;
   ArtboardHost* m_host = nullptr;
+  // See quietOwner.
+  Artboard* m_quietOwner = nullptr;
   // This artboard's own manager, allocated only by roots — an artboard
   // opened from a File, a scripted artboard, or one a caller explicitly
   // asks. Null on source artboards and on nested / component-list
@@ -242,6 +256,27 @@ private:
   FocusManager* m_activeFocusManager = nullptr;
   SemanticManager* m_activeSemanticManager = nullptr;
   rcp<SemanticNode> m_semanticBoundaryNode;
+
+  // A vector used within drawDrawableRange, cached here to avoid excessive
+  // allocation.
+  std::vector<Drawable*> m_drawDrawableRangePendingClips;
+
+#ifndef NDEBUG
+  // Because we're sharing the above vector across calls to drawDrawableRange,
+  // if this were called from multiple threads it would be bad, so in debug
+  // builds, we'll do some additional validation to ensure that the above vector
+  // is only being used within one thread.
+  std::thread::id m_drawDrawableRangeThreadID;
+#else
+  // Keep this in the structure in release mode, but give it a different name to
+  // ensure we don't actually use it where we're not expecting to.
+  // std::thread::id is no larger than 64 bits on any platform.
+  //
+  // Doing this keeps the size of the structure the same even if there's a
+  // debug/ndebug mismatch between header and source.
+  std::thread::id m_unusedThreadID;
+#endif
+
 #ifdef WITH_RIVE_TOOLS
   rcp<FocusNode> m_externalParentFocusNode;
   uint32_t m_seenImageRevealGeneration = 0;
@@ -308,6 +343,9 @@ private:
   // state machine controllers to sort their hittable components when they are
   // out of sync
   uint8_t m_drawOrderChangeCounter = 0;
+  // Set while a layer mask draws or measures its coverage; see
+  // drawsMaskCoverage. In the padding after m_drawOrderChangeCounter.
+  bool m_drawsMaskCoverage = false;
 #ifdef WITH_RIVE_TOOLS
   uint16_t m_artboardId = 0;
   // Instances borrow their source's animations and state machines, so
@@ -351,8 +389,13 @@ private:
   /// null if that slot is empty on this artboard.
   Component* componentForOrderEntry(const DependencyOrderEntry& entry) const;
   /// Builds (once) and returns this artboard's order recipe, or null if it
-  /// could not be expressed as index/slot pairs.
+  /// could not be expressed as index/slot pairs. Safe to call from several
+  /// threads at once, as instances of one source can be made on different
+  /// threads.
   const std::vector<DependencyOrderEntry>* dependencyOrderRecipe() const;
+  /// Fills m_DependencyOrderRecipe and says whether it is usable. Only
+  /// dependencyOrderRecipe calls it, holding the lock that serializes builds.
+  RecipeState buildDependencyOrderRecipe() const;
   /// Fills m_DependencyOrder from [source]'s recipe. False if unavailable or
   /// if anything about this instance does not line up, in which case the
   /// caller must fall back to sorting.
@@ -362,7 +405,9 @@ private:
   // source's through replaySourceDependencyOrder. Sidecar'd so the
   // instances that never build one carry 8 B rather than a vector header.
   mutable Sidecar<std::vector<DependencyOrderEntry>> m_DependencyOrderRecipe;
-  mutable RecipeState m_RecipeState = RecipeState::unbuilt;
+  // Published with release once the recipe is complete, so a reader that
+  // acquires valid sees the whole recipe without taking the build lock.
+  mutable std::atomic<RecipeState> m_RecipeState{RecipeState::unbuilt};
   void sortDrawOrder();
   // Injects each LayoutComponent's DrawableProxy into m_Drawables after its
   // last child, for layouts that paint, clip or are hit targets. Expects
@@ -394,12 +439,14 @@ public:
   // can tell a settled artboard from one that re-solves every frame.
   static uint64_t layoutPassCount() { return sm_layoutPassCount; }
   // Dirt reported to any artboard (onComponentDirty and onDirty calls).
-  static uint64_t sm_dirtNotifications;
+  // Atomic like sm_focusTreeBuilds: instances of one file can be made on
+  // several threads at once, and initializing one reports dirt.
+  static std::atomic<uint64_t> sm_dirtNotifications;
   // Runs of collapsed components updateComponents skipped in one step.
   static uint64_t sm_collapsedRunSkips;
   // Focus trees built (buildFocusTree calls that had a manager) across every
   // artboard.
-  static uint64_t sm_focusTreeBuilds;
+  static std::atomic<uint64_t> sm_focusTreeBuilds;
   static void incFrameId() { sm_frameId++; }
 #elif WITH_RIVE_TOOLS
   static void incFrameId() { sm_frameId++; }
@@ -419,6 +466,12 @@ public:
   static constexpr uint32_t kNoQuietRow = 0xFFFFFFFF;
   uint32_t quietHostRow() const { return m_quietHostRow; }
   void quietHostRow(uint32_t row) { m_quietHostRow = row; }
+  /// For an artboard a component instances for itself instead of hosting it
+  /// (a Text's own instance of a global text style), which has no host to
+  /// wake: the artboard the component is in, which its wakes wake instead
+  /// while it is marked quiet (see markHostedQuiet).
+  Artboard* quietOwner() const { return m_quietOwner; }
+  void quietOwner(Artboard* owner) { m_quietOwner = owner; }
   /// The row of its host list this artboard was last put in, kNoQuietRow
   /// before any. The list may have moved it out since; see
   /// ArtboardComponentList::showsInARow.
@@ -448,14 +501,22 @@ public:
   /// Whether this artboard's own per-frame work as a row (advanceInternal,
   /// updateDataBinds, reset and updatePass) would currently do nothing,
   /// what it hosts included. `never` for artboards whose content can't say
-  /// (scripts, joysticks, resettables, advancing converters, advancing
-  /// components that can't report, such as an artboard paint).
+  /// (joysticks, resettables, advancing converters, advancing components
+  /// that can't report, such as an artboard paint). A scripted drawable or
+  /// path effect says, from whether its script's advance is still running.
   AdvancingComponent::QuietState rowQuietState();
   /// Marks the artboards this one hosts in nested artboards, and theirs, as
   /// quiet with it, so whatever wakes one of them wakes this row: a list row
   /// goes quiet with all of them (see NestedArtboard::quietState). A nested
-  /// list's rows are already marked by that list.
+  /// list's rows are already marked by that list. So are the artboards its
+  /// Texts instance for their global text styles, with this one as their
+  /// quietOwner (see HostDataContextConsumer::markInstancesQuiet).
   void markHostedQuiet();
+  /// Components instancing things bound under this artboard's data context.
+  const std::vector<HostDataContextConsumer*>& hostDataContextConsumers() const
+  {
+    return m_hostDataContextConsumers;
+  }
   /// Whether, once marked, a collapsed host above this artboard can skip its
   /// advances. Each one notes where the change sequence stands for the
   /// machines below that read pending changes, so none may (see
@@ -611,6 +672,10 @@ public:
   // canvas. A clip pushed on the frame's renderer before the range isn't on
   // that canvas's renderer, though its owner still reads as clipping.
   bool drawsMaskedRange() const { return m_drawsMaskedRange; }
+  // Whether a layer mask is drawing or measuring its coverage on this
+  // artboard. Source brackets suppress only in the normal pass, so while this
+  // is set none of them hide anything.
+  bool drawsMaskCoverage() const { return m_drawsMaskCoverage; }
   uint32_t changeSerial() const { return m_changeSerial; }
   // Moves the change serial alone: a value the artboard's objects will be
   // set to changed (see BlendAccumulator's layer mode), so a pose resting on
@@ -767,8 +832,8 @@ public:
   bool isRoot() const;
 
   void onComponentDirty(Component* component);
-  /// A component in this artboard collapsed or uncollapsed.
-  void collapseChanged() { m_collapsedRunsDirty = true; }
+  /// `component`, in this artboard, collapsed or uncollapsed.
+  void collapseChanged(Component* component);
   void rotationChanged() override;
   void scaleXChanged() override;
   void scaleYChanged() override;
@@ -822,6 +887,15 @@ public:
   /// pointer. Null on a non-instance, or when no clone could be vended.
   ScriptedInterpolator* statefulInterpolator(
       const ScriptedInterpolator* source);
+#ifdef WITH_RIVE_SCRIPTING
+  /// The number of the component update running, or of the last one.
+  uint64_t updateSerial() const { return m_updateSerial; }
+  ScriptedReadTracker* readTracker() const { return m_readTracker.get(); }
+  ScriptedReadTracker* makeReadTracker();
+  /// A script set `component`'s world transform directly, which raises no
+  /// dirt: what read it is due again as if it had updated.
+  void scriptWroteWorldTransform(Component* component);
+#endif
   void calculateLayout();
   bool canHaveOverrides() override { return true; }
 
@@ -974,7 +1048,8 @@ public:
   /// nothing but this.
   bool handsOut(const Artboard* artboard) const;
   /// Whether the body failed to decode (a malformed file), which leaves the
-  /// artboard, or the one decoded() hands out in its place, empty.
+  /// artboard, or the one decoded() hands out in its place, empty. Instances
+  /// of either report it too.
   bool failedToDecode() const;
   /// What the import saw in a body it deferred: whether it may hold a text
   /// style paint or a state machine listener. Always true once decoded,

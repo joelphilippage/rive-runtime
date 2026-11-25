@@ -180,11 +180,10 @@ void TextStyleGlobal::updateArtboard(
     return;
   }
 
-  // asset == nullptr and propertyValue == -1 is the property explicitly set
-  // to no artboard. A run can't shape without a paint, so revert to the
-  // authored style instead of clearing it.
-  bool explicitNull = viewModelInstanceArtboard->asset() == nullptr &&
-                      viewModelInstanceArtboard->propertyValue() == -1;
+  // An empty value is the property explicitly set to no artboard. A run can't
+  // shape without a paint, so revert to the authored style instead of clearing
+  // it.
+  bool explicitNull = viewModelInstanceArtboard->isEmpty();
   Artboard* target = explicitNull ? m_sourceArtboard
                                   : findArtboard(
                                         viewModelInstanceArtboard,
@@ -312,13 +311,22 @@ AdvancingComponent::QuietState TextStyleGlobal::quietState()
   {
     return QuietState::quiet;
   }
-  // A bound view model instance can change at any time without waking this
-  // row.
-  if (m_boundViewModelInstance != nullptr)
-  {
-    return QuietState::never;
-  }
+  // A change to a bound view model instance reaches the style's binds,
+  // which wake this row once it is quiet (see markInstancesQuiet).
   return m_instance->quietState();
+}
+
+void TextStyleGlobal::markInstancesQuiet(Artboard* host)
+{
+  if (m_instance != nullptr)
+  {
+    m_instance->markQuiet(host);
+  }
+}
+
+bool TextStyleGlobal::instancesMarkedQuiet() const
+{
+  return m_instance == nullptr || m_instance->markedQuiet();
 }
 
 bool TextStyleGlobal::listensToRuns() const

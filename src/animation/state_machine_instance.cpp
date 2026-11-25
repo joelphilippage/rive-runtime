@@ -1275,6 +1275,21 @@ static bool isDragPass(ListenerType hitType)
   return hitType == ListenerType::dragStart || hitType == ListenerType::dragEnd;
 }
 
+// A hover exit stays one all the way down: the pointer hasn't left.
+static HitResult forwardExit(
+    const StateMachineInstance* host,
+    StateMachineInstance* nested,
+    Vec2D position,
+    int pointerId)
+{
+  if (nested == nullptr)
+  {
+    return HitResult::none;
+  }
+  return host->inHoverExit() ? nested->hoverExit(position, pointerId)
+                             : nested->pointerExit(position, pointerId);
+}
+
 class HitDrawable : public HitComponent
 {
 public:
@@ -1376,7 +1391,8 @@ public:
     // gesture chains outward.
     for (auto listenerGroup : listeners)
     {
-      if (listenerGroup->scrollProxy() != nullptr)
+      if (listenerGroup->scrollProxy() != nullptr ||
+          listenerGroup->passesScroll())
       {
         return false;
       }
@@ -1498,12 +1514,9 @@ public:
     {
       // Disabled is per pointer (a drag, or a capture listener's claim);
       // consumed is shared, so another pointer's event clears it.
-      if (listenerGroup->isConsumed() ||
-          listenerGroup->isPointerDisabled(pointerId))
-      {
-        continue;
-      }
-      if (listenerGroup->processEvent(
+      if (!listenerGroup->isConsumed() &&
+          !listenerGroup->isPointerDisabled(pointerId) &&
+          listenerGroup->processEvent(
               m_component,
               position,
               pointerId,
@@ -1512,6 +1525,14 @@ public:
               canHit,
               timeStamp,
               m_stateMachineInstance) == ProcessEventResult::scroll)
+      {
+        isBlockingEvent = true;
+      }
+      // A group targeting a container is shared by all of its shapes,
+      // and its actions run from whichever shape reaches it first, not
+      // necessarily the one under the pointer. Checking consumed groups
+      // too lets that hovered shape block when a script called hit().
+      if (listenerGroup->isOpaqueHit())
       {
         isBlockingEvent = true;
       }
@@ -1576,6 +1597,23 @@ public:
   {
     return m_component->hitTestPoint(position, true, true);
   }
+};
+
+// A text input's hit: opaque to the pointer, so a press or a drag on the
+// field stays with it, but not to a wheel or trackpad scroll. The field has
+// no scroll of its own to spend one on, so the scroll goes on to the view
+// behind it, as it does past a text field on any platform.
+class HitTextInput : public HitExpandable
+{
+public:
+  HitTextInput(
+      Drawable* drawable,
+      Component* component,
+      StateMachineInstance* stateMachineInstance)
+      : HitExpandable(drawable, component, stateMachineInstance, true)
+  {}
+
+  bool occludesScroll(Vec2D position) override { return false; }
 };
 
 class HitTextRun : public HitExpandable
@@ -1941,7 +1979,10 @@ public:
   {
     auto nestedArtboard = m_component->as<NestedArtboard>();
     HitResult hitResult = HitResult::none;
-    if (hitType == ListenerType::exit)
+    // Something above covers the pointer, which hasn't left or lifted.
+    const bool hover = hitType == ListenerType::exit &&
+                       m_stateMachineInstance->inHoverExit();
+    if (hitType == ListenerType::exit && !hover)
     {
       // The pointer left: the machines below forget it, and so does this.
       m_pointersOff.remove(pointerId);
@@ -1949,7 +1990,7 @@ public:
     // A lift for a press this host passed down has to reach the machines
     // below, or the press stays behind in their listener groups.
     const bool lifted = hitType == ListenerType::up ||
-                        hitType == ListenerType::exit;
+                        (hitType == ListenerType::exit && !hover);
     const bool liftsPress = lifted && m_pressed.has(pointerId);
     if (lifted)
     {
@@ -2055,7 +2096,9 @@ public:
               }
               break;
             case ListenerType::exit:
-              hitResult = nestedStateMachine->pointerExit(
+              hitResult = forwardExit(
+                  m_stateMachineInstance,
+                  nestedStateMachine->stateMachineInstance(),
                   nestedPosition,
                   pointerId);
               break;
@@ -2085,11 +2128,18 @@ public:
               // left: a drag or claim here that turned it off still holds.
               if (auto smi = nestedStateMachine->stateMachineInstance())
               {
-                smi->hoverExit(nestedPosition, pointerId);
+                smi->hoverExit(
+                    nestedPosition,
+                    pointerId,
+                    hitType == ListenerType::up);
               }
               break;
             case ListenerType::exit:
-              nestedStateMachine->pointerExit(nestedPosition, pointerId);
+              forwardExit(
+                  m_stateMachineInstance,
+                  nestedStateMachine->stateMachineInstance(),
+                  nestedPosition,
+                  pointerId);
               break;
             case ListenerType::dragStart:
             case ListenerType::dragEnd:
@@ -2237,6 +2287,12 @@ private:
   }
 };
 
+// Every row sits under the same list transform, so an event's position is
+// mapped into the list once (worldToList), then into each row by taking off
+// that row's offset (listToLocal). Keep worldToLocal out of the row loops:
+// Safari's WebAssembly optimizer (JavaScriptCore's OMG tier, reported on
+// Safari 26.4 and iOS 26.5) miscompiled them when it inlined worldToLocal,
+// and only the first row walked, the top-most, kept getting pointer events.
 class HitComponentList : public HitComponent
 {
 public:
@@ -2250,7 +2306,9 @@ public:
   bool hitTest(Vec2D position) const override
   {
     auto componentList = m_component->as<ArtboardComponentList>();
-    if (componentList->isCollapsed() || componentList->isHidden())
+    Vec2D inList;
+    if (componentList->isCollapsed() || componentList->isHidden() ||
+        !componentList->worldToList(position, &inList))
     {
       return false;
     }
@@ -2259,9 +2317,9 @@ public:
     {
       const int i = *it;
       Vec2D listPosition;
-      if (!componentList->worldToLocal(position, &listPosition, i))
+      if (!componentList->listToLocal(inList, &listPosition, i))
       {
-        // Mounted artboard isn't ready or has a 0 scale transform.
+        // Mounted artboard isn't ready.
         continue;
       }
       auto stateMachine = componentList->stateMachineInstance(i);
@@ -2275,7 +2333,9 @@ public:
   bool hitTestBounded(Vec2D position) const override
   {
     auto componentList = m_component->as<ArtboardComponentList>();
-    if (componentList->isCollapsed() || componentList->isHidden())
+    Vec2D inList;
+    if (componentList->isCollapsed() || componentList->isHidden() ||
+        !componentList->worldToList(position, &inList))
     {
       return false;
     }
@@ -2284,7 +2344,7 @@ public:
     {
       const int i = *it;
       Vec2D listPosition;
-      if (!componentList->worldToLocal(position, &listPosition, i))
+      if (!componentList->listToLocal(inList, &listPosition, i))
       {
         continue;
       }
@@ -2297,22 +2357,22 @@ public:
     return false;
   }
 
-  /// Maps a parent-space delta into item i. A delta is a vector, so it
-  /// takes the mapping's linear part only.
-  bool itemDelta(
+  /// Maps a parent-space delta into the list, where position maps to
+  /// inList. A delta is a vector, so it takes the mapping's linear part
+  /// only, and a row's offset doesn't change it: it's the same in every row.
+  static bool listDelta(
       ArtboardComponentList* componentList,
-      int i,
       Vec2D position,
-      Vec2D listPosition,
+      Vec2D inList,
       Vec2D delta,
       Vec2D& out)
   {
     Vec2D shifted;
-    if (!componentList->worldToLocal(position + delta, &shifted, i))
+    if (!componentList->worldToList(position + delta, &shifted))
     {
       return false;
     }
-    out = shifted - listPosition;
+    out = shifted - inList;
     return true;
   }
 
@@ -2321,7 +2381,11 @@ public:
   bool wantsScroll(Vec2D position, const ScrollEvent& event) override
   {
     auto componentList = m_component->as<ArtboardComponentList>();
-    if (componentList->isCollapsed())
+    Vec2D inList;
+    ScrollEvent mapped = event;
+    if (componentList->isCollapsed() ||
+        !componentList->worldToList(position, &inList) ||
+        !listDelta(componentList, position, inList, event.delta, mapped.delta))
     {
       return false;
     }
@@ -2330,23 +2394,12 @@ public:
     {
       const int i = *it;
       Vec2D listPosition;
-      if (!componentList->worldToLocal(position, &listPosition, i))
+      if (!componentList->listToLocal(inList, &listPosition, i))
       {
         continue;
       }
       auto stateMachine = componentList->stateMachineInstance(i);
       if (stateMachine == nullptr)
-      {
-        continue;
-      }
-      ScrollEvent mapped = event;
-      if (!itemDelta(
-              componentList,
-              i,
-              position,
-              listPosition,
-              event.delta,
-              mapped.delta))
       {
         continue;
       }
@@ -2365,7 +2418,9 @@ public:
   bool hasScrollTarget(Vec2D position) override
   {
     auto componentList = m_component->as<ArtboardComponentList>();
-    if (componentList->isCollapsed())
+    Vec2D inList;
+    if (componentList->isCollapsed() ||
+        !componentList->worldToList(position, &inList))
     {
       return false;
     }
@@ -2374,7 +2429,7 @@ public:
     {
       const int i = *it;
       Vec2D listPosition;
-      if (!componentList->worldToLocal(position, &listPosition, i))
+      if (!componentList->listToLocal(inList, &listPosition, i))
       {
         continue;
       }
@@ -2398,7 +2453,9 @@ public:
   bool listensToButtonAt(Vec2D position, PointerButton button) override
   {
     auto componentList = m_component->as<ArtboardComponentList>();
-    if (componentList->isCollapsed() || componentList->isHidden())
+    Vec2D inList;
+    if (componentList->isCollapsed() || componentList->isHidden() ||
+        !componentList->worldToList(position, &inList))
     {
       return false;
     }
@@ -2407,7 +2464,7 @@ public:
     {
       const int i = *it;
       Vec2D listPosition;
-      if (!componentList->worldToLocal(position, &listPosition, i))
+      if (!componentList->listToLocal(inList, &listPosition, i))
       {
         continue;
       }
@@ -2424,7 +2481,9 @@ public:
   bool occludesScroll(Vec2D position) override
   {
     auto componentList = m_component->as<ArtboardComponentList>();
-    if (componentList->isCollapsed())
+    Vec2D inList;
+    if (componentList->isCollapsed() ||
+        !componentList->worldToList(position, &inList))
     {
       return false;
     }
@@ -2433,7 +2492,7 @@ public:
     {
       const int i = *it;
       Vec2D listPosition;
-      if (!componentList->worldToLocal(position, &listPosition, i))
+      if (!componentList->listToLocal(inList, &listPosition, i))
       {
         continue;
       }
@@ -2496,7 +2555,11 @@ public:
       int pointerId) override
   {
     auto componentList = m_component->as<ArtboardComponentList>();
-    if (componentList->isCollapsed())
+    Vec2D inList;
+    ScrollEvent mapped = event;
+    if (componentList->isCollapsed() ||
+        !componentList->worldToList(position, &inList) ||
+        !listDelta(componentList, position, inList, event.delta, mapped.delta))
     {
       return HitResult::none;
     }
@@ -2514,18 +2577,7 @@ public:
           continue;
         }
         Vec2D listPosition;
-        if (!componentList->worldToLocal(position, &listPosition, i))
-        {
-          continue;
-        }
-        ScrollEvent mapped = event;
-        if (!itemDelta(
-                componentList,
-                i,
-                position,
-                listPosition,
-                event.delta,
-                mapped.delta))
+        if (!componentList->listToLocal(inList, &listPosition, i))
         {
           continue;
         }
@@ -2558,20 +2610,24 @@ public:
     auto componentList = m_component->as<ArtboardComponentList>();
     HitResult hitResult = HitResult::none;
     bool runningCanHit = canHit;
+    // See HitNestedArtboard::processEvent.
+    const bool hover = hitType == ListenerType::exit &&
+                       m_stateMachineInstance->inHoverExit();
     if (hitType == ListenerType::exit)
     {
-      // See HitNestedArtboard::processEvent.
-      m_pointersOff.remove(pointerId);
-      componentList->forgetPointer(pointerId);
+      if (!hover)
+      {
+        m_pointersOff.remove(pointerId);
+        componentList->forgetPointer(pointerId);
+      }
     }
     else
     {
       // For a row the list stops showing, which gets its exit then.
       componentList->notePointer(pointerId, position);
     }
-    // See HitNestedArtboard::processEvent.
     const bool lifted = hitType == ListenerType::up ||
-                        hitType == ListenerType::exit;
+                        (hitType == ListenerType::exit && !hover);
     const bool liftsPress = lifted && m_pressed.has(pointerId);
     if (lifted)
     {
@@ -2587,12 +2643,15 @@ public:
     {
       m_pressed.add(pointerId);
     }
+    Vec2D inList;
+    const bool listMapped = componentList->worldToList(position, &inList);
     const auto& order = componentList->orderedListIndices();
     for (auto it = order.rbegin(); it != order.rend(); ++it)
     {
       const int i = *it;
       Vec2D listPosition;
-      bool mapped = componentList->worldToLocal(position, &listPosition, i);
+      bool mapped = listMapped &&
+                    componentList->listToLocal(inList, &listPosition, i);
       auto stateMachine = componentList->stateMachineInstance(i);
       if (hidden || !mapped)
       {
@@ -2633,7 +2692,9 @@ public:
                   pointerId);
               break;
             case ListenerType::exit:
-              itemHitResult = stateMachine->pointerExit(
+              itemHitResult = forwardExit(
+                  m_stateMachineInstance,
+                  stateMachine,
                   listPosition,
                   pointerId);
               break;
@@ -2685,10 +2746,17 @@ public:
             case ListenerType::move:
               // Covered by an item or something drawn above, not left: see
               // HitNestedArtboard::processEvent.
-              stateMachine->hoverExit(listPosition, pointerId);
+              stateMachine->hoverExit(
+                  listPosition,
+                  pointerId,
+                  hitType == ListenerType::up);
               break;
             case ListenerType::exit:
-              stateMachine->pointerExit(listPosition, pointerId);
+              forwardExit(
+                  m_stateMachineInstance,
+                  stateMachine,
+                  listPosition,
+                  pointerId);
               break;
             case ListenerType::dragStart:
             case ListenerType::dragEnd:
@@ -2826,14 +2894,16 @@ public:
   bool blocksCapture(Vec2D position) override
   {
     auto componentList = m_component->as<ArtboardComponentList>();
-    if (componentList->isCollapsed() || componentList->isHidden())
+    Vec2D inList;
+    if (componentList->isCollapsed() || componentList->isHidden() ||
+        !componentList->worldToList(position, &inList))
     {
       return false;
     }
     for (int i : componentList->orderedListIndices())
     {
       Vec2D listPosition;
-      if (!componentList->worldToLocal(position, &listPosition, i))
+      if (!componentList->listToLocal(inList, &listPosition, i))
       {
         continue;
       }
@@ -2859,7 +2929,9 @@ public:
       PointerButton button) override
   {
     auto componentList = m_component->as<ArtboardComponentList>();
-    if (componentList->isCollapsed() || componentList->isHidden())
+    Vec2D inList;
+    if (componentList->isCollapsed() || componentList->isHidden() ||
+        !componentList->worldToList(position, &inList))
     {
       return HitResult::none;
     }
@@ -2878,7 +2950,7 @@ public:
         continue;
       }
       Vec2D listPosition;
-      if (!componentList->worldToLocal(position, &listPosition, i))
+      if (!componentList->listToLocal(inList, &listPosition, i))
       {
         continue;
       }
@@ -2888,7 +2960,7 @@ public:
         auto aboveMachine = componentList->stateMachineInstance(above);
         Vec2D abovePosition;
         if (aboveMachine != nullptr &&
-            componentList->worldToLocal(position, &abovePosition, above) &&
+            componentList->listToLocal(inList, &abovePosition, above) &&
             aboveMachine->pointerOccludedAt(abovePosition))
         {
           occluded = true;
@@ -3452,9 +3524,18 @@ HitResult StateMachineInstance::updateListeners(
   // hears the pointer, so a drag that starts on a button in a list scrolls
   // the list (its dragStart pass turns the button's pointer off).
   Component* opaqueComponent = nullptr;
-  // Process the events
-  for (const auto& hitShape : m_hitComponents)
+  // A capture listener whose action called hit() made its target opaque for
+  // this event, so what is drawn below the target is occluded here.
+  size_t opaqueCaptureIndex = SIZE_MAX;
+  if (auto* extras = inputExtras())
   {
+    opaqueCaptureIndex = extras->opaqueCaptureIndex;
+    extras->opaqueCaptureIndex = SIZE_MAX;
+  }
+  // Process the events
+  for (size_t i = 0; i < m_hitComponents.size(); i++)
+  {
+    const auto& hitShape = m_hitComponents[i];
     bool passesOpaque = hitOpaque && opaqueComponent != nullptr &&
                         hitShape->scrollViewContains(opaqueComponent);
     HitResult hitResult = hitShape->processEvent(
@@ -3469,6 +3550,15 @@ HitResult StateMachineInstance::updateListeners(
     {
       hitSomething = true;
       if (hitResult == HitResult::hitOpaque && !hitOpaque)
+      {
+        hitOpaque = true;
+        opaqueComponent = hitShape->component();
+      }
+    }
+    if (i == opaqueCaptureIndex && !m_inPointerMiss && !contentsCollapsed)
+    {
+      hitSomething = true;
+      if (!hitOpaque)
       {
         hitOpaque = true;
         opaqueComponent = hitShape->component();
@@ -3558,8 +3648,11 @@ HitResult StateMachineInstance::capturePointer(
   // here: a host's capture listener runs before any of its contents'. Only
   // hosts with a capture listener somewhere inside are visited, and what is
   // drawn above them only tested as far as the lowest of those. One under an
-  // opaque hit drawn above it only sees the pointer leave, as in the normal
-  // phase.
+  // opaque hit drawn above it, or under a capture hit whose listener called
+  // hit() (here, or in a host drawn above it), only sees the pointer leave,
+  // as in the normal phase.
+  const size_t opaqueCaptureIndex = hasLocal ? extras->opaqueCaptureIndex
+                                             : SIZE_MAX;
   bool occluded = collapsed;
   size_t tested = 0;
   for (size_t i = 0; i < m_hitComponents.size(); i++)
@@ -3576,14 +3669,23 @@ HitResult StateMachineInstance::capturePointer(
         occluded = true;
       }
     }
-    result = combineHitResults(
-        result,
-        hitComponent->capturePointer(
-            position,
-            occluded ? ListenerType::exit : hitType,
-            pointerId,
-            timeStamp,
-            button));
+    if (i > opaqueCaptureIndex)
+    {
+      occluded = true;
+    }
+    HitResult nested = hitComponent->capturePointer(
+        position,
+        occluded ? ListenerType::exit : hitType,
+        pointerId,
+        timeStamp,
+        button);
+    // A capture listener in there called hit(): what this host draws below
+    // it, the next hosts included, is occluded too.
+    if (nested == HitResult::hitOpaque)
+    {
+      occluded = true;
+    }
+    result = combineHitResults(result, nested);
   }
   return result;
 }
@@ -3597,6 +3699,7 @@ HitResult StateMachineInstance::captureLocalPointer(
     bool collapsed)
 {
   auto& extras = *inputExtras();
+  extras.opaqueCaptureIndex = SIZE_MAX;
   // A claim lasts until its release. One still here at the next press of
   // its button lost its release on the way (the machine wasn't reached for
   // it), so it goes before this press can take a new one. A press of
@@ -3656,6 +3759,18 @@ HitResult StateMachineInstance::captureLocalPointer(
     }
   }
 
+  auto occluded = [&](const CaptureHit& captureHit) {
+    for (const auto& occluder : occluders)
+    {
+      if (occluder.drawIndex < captureHit.drawIndex &&
+          !componentWithin(occluder.component, captureHit.target))
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+
   HitResult result = HitResult::none;
   for (size_t i = 0; i < extras.captureHits.size(); i++)
   {
@@ -3668,16 +3783,7 @@ HitResult StateMachineInstance::captureLocalPointer(
     {
       continue;
     }
-    bool canHit = !collapsed;
-    for (const auto& occluder : occluders)
-    {
-      if (occluder.drawIndex < captureHit.drawIndex &&
-          !componentWithin(occluder.component, captureHit.target))
-      {
-        canHit = false;
-        break;
-      }
-    }
+    bool canHit = !collapsed && !occluded(captureHit);
     group->processEvent(
         captureHit.hit->component(),
         position,
@@ -3698,7 +3804,37 @@ HitResult StateMachineInstance::captureLocalPointer(
       {
         claimPointer(captureHit.target, pointerId, button);
       }
+      // An action that called hit() makes the listener's target opaque for
+      // this event, from the topmost of its hits under the pointer, as each
+      // hovered shape of a group does in the normal phase. What is drawn
+      // below that hit is occluded from here on: for the capture listeners
+      // still to run, the nested machines after them, and the normal phase.
+      if (group->isOpaqueHit())
+      {
+        const CaptureHit* opaque = nullptr;
+        for (const auto& member : extras.captureHits)
+        {
+          if (member.group == group &&
+              (opaque == nullptr || member.drawIndex < opaque->drawIndex) &&
+              !occluded(member) && member.hit->hitTest(position))
+          {
+            opaque = &member;
+          }
+        }
+        if (opaque != nullptr)
+        {
+          occluders.push_back(
+              {opaque->drawIndex, hierarchyComponent(opaque->hit)});
+          extras.opaqueCaptureIndex = std::min(
+              extras.opaqueCaptureIndex,
+              opaque->drawIndex);
+        }
+      }
     }
+  }
+  if (extras.opaqueCaptureIndex != SIZE_MAX)
+  {
+    result = HitResult::hitOpaque;
   }
   for (auto& ended : dragEnded)
   {
@@ -4504,6 +4640,7 @@ StateMachineInstance::StateMachineInstance(
     , m_hostDispatching(false)
     , m_captureRunByHost(false)
     , m_inPointerMiss(false)
+    , m_inHoverExit(false)
     , m_awaitingAsync(false)
 {
   const auto count = machine->inputCount();
@@ -5006,13 +5143,12 @@ StateMachineInstance::StateMachineInstance(
     auto textInputGroup = std::make_unique<TextInputListenerGroup>(
         textInput,
         this);
-    auto hitExpandable = std::make_unique<HitExpandable>(
+    auto hitTextInput = std::make_unique<HitTextInput>(
         textInput->as<Drawable>(),
         textInput->as<Component>(),
-        this,
-        true); // isOpaque - TextInput blocks hits behind it
-    hitExpandable->addListener(textInputGroup.get());
-    m_hitComponents.push_back(std::move(hitExpandable));
+        this);
+    hitTextInput->addListener(textInputGroup.get());
+    m_hitComponents.push_back(std::move(hitTextInput));
     m_listenerGroups.push_back(std::move(textInputGroup));
   }
 #endif
@@ -5379,11 +5515,13 @@ void StateMachineInstance::applyEvents()
   }
 }
 
-void StateMachineInstance::setExternalFocusManager(FocusManager* manager)
+void StateMachineInstance::setExternalFocusManager(
+    FocusManager* manager,
+    bool buildTree)
 {
   if (m_artboardInstance != nullptr)
   {
-    m_artboardInstance->adoptFocusManager(manager);
+    m_artboardInstance->adoptFocusManager(manager, buildTree);
   }
 }
 
@@ -5890,7 +6028,7 @@ bool StateMachineInstance::skipWhileAwaitingAsync(float seconds)
   if (sm_verifyAsyncSkips)
   {
     // Advancing by 0 always reports keep going (see the overload below).
-    auto dirt = Artboard::sm_dirtNotifications;
+    uint64_t dirt = Artboard::sm_dirtNotifications;
     auto sequence = ViewModelInstanceValue::latestChangeSequence();
     bool keepGoing = advanceAndApply(seconds, true) && seconds != 0.0f;
     if (keepGoing || dirt != Artboard::sm_dirtNotifications ||
@@ -6743,12 +6881,18 @@ bool StateMachineInstance::isPointerDisabled(int pointerId) const
   return std::find(ids.begin(), ids.end(), pointerId) != ids.end();
 }
 
-HitResult StateMachineInstance::hoverExit(Vec2D position, int pointerId)
+HitResult StateMachineInstance::hoverExit(
+    Vec2D position,
+    int pointerId,
+    bool lifted)
 {
   const bool disabled = isPointerDisabled(pointerId);
   // The exit releases every group's state for the pointer, the disabled
   // phase among them, so what turned the pointer off has to again.
+  const bool wasInHoverExit = m_inHoverExit;
+  m_inHoverExit = !lifted;
   HitResult result = pointerExit(position, pointerId);
+  m_inHoverExit = wasInHoverExit;
   if (disabled)
   {
     disablePointerEvents(pointerId);
@@ -6818,6 +6962,13 @@ bool StateMachineInstance::applyHostedReports()
     applied = true;
   }
   return applied;
+}
+
+void StateMachineInstance::applyQueuedFocusEvents()
+{
+  forEachHostedMachine(
+      [](StateMachineInstance* machine) { machine->applyQueuedFocusEvents(); });
+  processFocusEvents();
 }
 
 void StateMachineInstance::applyPendingReports()

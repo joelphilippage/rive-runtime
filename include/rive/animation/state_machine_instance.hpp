@@ -260,6 +260,8 @@ public:
   /// sets off. Hosted machines then miss too rather than see the pointer
   /// exit, which would end their drags.
   bool inPointerMiss() const { return m_inPointerMiss; }
+  /// Whether a hoverExit is running for a pointer that hasn't lifted.
+  bool inHoverExit() const { return m_inHoverExit; }
   HitResult dragStart(
       Vec2D position,
       float timeStamp = 0,
@@ -533,8 +535,10 @@ public:
   /// Set an external focus manager to use instead of the internal one.
   /// This is used when a nested artboard should share focus with its parent.
   /// If the focus tree was already built with a different manager, it will
-  /// be rebuilt with the new manager.
-  void setExternalFocusManager(FocusManager* manager);
+  /// be rebuilt with the new manager. With [buildTree] false the new tree is
+  /// left to the caller, which builds it where it belongs (see
+  /// Artboard::adoptFocusManager).
+  void setExternalFocusManager(FocusManager* manager, bool buildTree = true);
 
   /// Set focus to a specific FocusData's node.
   void setFocus(FocusData* focusData);
@@ -659,7 +663,8 @@ public:
   /// contents covers the pointer, which hasn't left. Unlike pointerExit, it
   /// leaves the pointer off if it was: the drag or claim that turned it off
   /// still holds.
-  HitResult hoverExit(Vec2D position, int pointerId = 0);
+  /// Pass lifted for an up under the cover: a script's press then ends.
+  HitResult hoverExit(Vec2D position, int pointerId = 0, bool lifted = false);
   /// The exit a host sends a machine it is about to stop showing (a list
   /// row going). Unlike pointerExit, nothing that turned the pointer off
   /// for this machine or a machine it hosts (a drag, a capture claim) keeps
@@ -671,6 +676,11 @@ public:
   /// their advances would, for a machine its host is about to drop or reset
   /// while it is still bound to the data those reports act on.
   void applyPendingReports();
+  /// Runs the focus and blur listeners queued since the last advance, on
+  /// this machine and the machines it hosts, for the same host: a row that
+  /// gives up focus as its list recycles it gets no advance to run them in,
+  /// and the focus may have been in an artboard or a list the row hosts.
+  void applyQueuedFocusEvents();
   void dispose();
 
 private:
@@ -704,6 +714,8 @@ private:
   bool m_captureRunByHost : 1;
   // See inPointerMiss.
   bool m_inPointerMiss : 1;
+  // See inHoverExit.
+  bool m_inHoverExit : 1;
   // The last advanceAndApply(float) settled with only its scripts' async
   // work outstanding and marked the artboard quiet, so frames skip the
   // advance until something wakes it (see skipWhileAwaitingAsync).

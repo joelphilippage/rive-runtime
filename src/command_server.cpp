@@ -940,7 +940,6 @@ void CommandServer::serveUntilDisconnect()
 bool CommandServer::waitCommands()
 {
   PODStream& commandStream = m_commandQueue->m_commandStream;
-  if (commandStream.empty())
   {
     std::unique_lock<std::mutex> lock(m_commandQueue->m_commandMutex);
     while (commandStream.empty())
@@ -989,8 +988,10 @@ bool CommandServer::processCommands()
         FileHandle handle;
         uint64_t requestId;
         std::vector<uint8_t> rivBytes;
+        FileImportOptions importOptions;
         commandStream >> handle;
         commandStream >> requestId;
+        commandStream >> importOptions;
         m_commandQueue->m_byteVectors >> rivBytes;
 #ifdef WITH_RIVE_SCRIPTING
         ScriptingContextFactory scriptingContextFactory;
@@ -1020,7 +1021,9 @@ bool CommandServer::processCommands()
             m_factory,
             nullptr,
             fileAssetLoader,
-            vm.get());
+            vm.get(),
+            false,
+            importOptions);
 
 #else
 #ifdef WITH_RIVE_SCRIPTING
@@ -1032,7 +1035,10 @@ bool CommandServer::processCommands()
             rivBytes,
             m_factory,
             nullptr,
-            fileAssetLoader);
+            fileAssetLoader,
+            nullptr,
+            false,
+            importOptions);
 #endif
 
         if (file != nullptr)
@@ -1448,8 +1454,31 @@ bool CommandServer::processCommands()
         lock.unlock();
         if (rive::File* file = getFile(fileHandle))
         {
-          if (auto artboard = name.empty() ? file->bindableArtboardDefault()
-                                           : file->bindableArtboardNamed(name))
+          auto artboard = name.empty() ? file->bindableArtboardDefault()
+                                       : file->bindableArtboardNamed(name);
+          // Instancing decodes a deferred body. One that failed hands out an
+          // empty artboard, which is reported instead of stored.
+          const char* failure = nullptr;
+          if (!artboard)
+          {
+            failure = "not found.";
+          }
+          else if (artboard->artboard()->failedToDecode())
+          {
+            failure = "failed to decode.";
+          }
+          if (failure != nullptr)
+          {
+            ErrorReporter<FileHandle>(
+                this,
+                fileHandle,
+                requestId,
+                CommandQueue::Message::fileError)
+                << (name.empty() ? std::string("default artboard")
+                                 : "artboard \"" + name + "\"")
+                << " " << failure;
+          }
+          else
           {
             m_artboardDependencies[handle] = {};
             m_artboards[handle] = std::move(artboard);
@@ -1460,15 +1489,6 @@ bool CommandServer::processCommands()
             messageStream << fileHandle;
             messageStream << handle;
             messageStream << requestId;
-          }
-          else
-          {
-            ErrorReporter<FileHandle>(
-                this,
-                fileHandle,
-                requestId,
-                CommandQueue::Message::fileError)
-                << "artboard \"" << name << "\" not found.";
           }
         }
         else
@@ -3210,11 +3230,19 @@ bool CommandServer::processCommands()
           auto file = getFile(fileHandle);
           if (file)
           {
-            auto defaultViewModel = file->defaultArtboardViewModel(artboard);
-
-            if (defaultViewModel)
+            if (artboard->viewModelId() == kEmptyId)
             {
-              auto defaultInstance = defaultViewModel->createDefaultInstance();
+              // An artboard without a view model gets an empty answer.
+              std::unique_lock<std::mutex> messageLock(
+                  m_commandQueue->m_messageMutex);
+              messageStream << CommandQueue::Message::defaultViewModelReceived;
+              messageStream << artboardHandle;
+              messageStream << requestId;
+              messageStream << false;
+            }
+            else if (auto viewModel = file->defaultArtboardViewModel(artboard))
+            {
+              auto defaultInstance = viewModel->createDefaultInstance();
               if (defaultInstance)
               {
                 std::unique_lock<std::mutex> messageLock(
@@ -3223,7 +3251,8 @@ bool CommandServer::processCommands()
                     << CommandQueue::Message::defaultViewModelReceived;
                 messageStream << artboardHandle;
                 messageStream << requestId;
-                m_commandQueue->m_messageNames << defaultViewModel->name();
+                messageStream << true;
+                m_commandQueue->m_messageNames << viewModel->name();
                 m_commandQueue->m_messageNames << defaultInstance->name();
               }
               else

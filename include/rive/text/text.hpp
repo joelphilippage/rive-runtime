@@ -20,6 +20,7 @@
 #include "rive/viewmodel/property_symbol_dependent.hpp"
 #include "rive/dirtyable.hpp"
 #include "rive/enums.hpp"
+#include "rive/lazy_vector.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -37,6 +38,7 @@ class Renderer;
 class StateMachineInstance;
 class TextModifierGroup;
 class TextStyleBackground;
+class TextStyleDecoration;
 class TextStylePaint;
 class TextStyleReference;
 class DataContext;
@@ -120,9 +122,11 @@ struct TextBoundsInfo
   float totalHeight;
   int ellipsisLine;
   bool isEllipsisLineLast;
-  // Vertical trim removed from the top (ascent above the first line's cap- or
-  // x-height) and bottom (descent below the last line's baseline / natural
-  // descent). Both are zero when trim is disabled (TextTrimTop/Bottom::none).
+  // Vertical trim removed from the top (ascent above the first line's cap-
+  // or x-height, or highest outline) and bottom (descent below the last
+  // line's baseline / natural descent, or lowest outline). Both are zero when
+  // trim is disabled (TextTrimTop/Bottom::none). Only the ink edges go
+  // negative, growing the box around an outline that leaves its line.
   float topTrim;
   float bottomTrim;
 };
@@ -244,6 +248,8 @@ public:
   void hostDataContext(rcp<DataContext> value) override;
   void relinkHostDataContext() override;
   void updateHostedDataBinds() override;
+  void markInstancesQuiet(Artboard* host) override;
+  bool instancesMarkedQuiet() const override;
 
   void file(File* value) { m_file = value; }
   File* file() const { return m_file; }
@@ -405,6 +411,18 @@ public:
       TextWrap wrap,
       TextWordBreak wordBreak = TextWordBreak::breakWord,
       float minAlignWidth = 0.0f);
+  /// Breaks only paragraphs [first, end) again, into their slots in lines.
+  /// A width of -1 aligns to the widest line of all, so it needs all of them.
+  static void BreakLines(
+      const SimpleArray<Paragraph>& paragraphs,
+      SimpleArray<SimpleArray<GlyphLine>>& lines,
+      size_t first,
+      size_t end,
+      float width,
+      TextAlign align,
+      TextWrap wrap,
+      TextWordBreak wordBreak = TextWordBreak::breakWord,
+      float minAlignWidth = 0.0f);
   const std::vector<TextStylePaint*>& textStylePaints()
   {
     return m_textStylePaints;
@@ -505,8 +523,15 @@ private:
   std::vector<std::pair<TextStylePaint*, std::unique_ptr<TextStyleGeometry>>>
       m_sharedGeometry;
   TextStyleGeometry& sharedGeometry(TextStylePaint* paint);
-  // Backgrounds of global styles' paints this Text used in its last build.
-  std::vector<TextStyleBackground*> m_globalBackgrounds;
+  // Global styles' paints this Text drew with in its last build that have a
+  // background or decorations. Those aren't this Text's children, so it
+  // resets, updates and draws them itself. Most Texts have none: 8 bytes
+  // until the first one.
+  LazyVector<TextStylePaint*> m_adornedGlobalStyles;
+  void drawDecorations(
+      Renderer* renderer,
+      const Mat2D& worldTransform,
+      bool overGlyphs);
   SimpleArray<Paragraph> m_shape;
   SimpleArray<Paragraph> m_modifierShape;
   SimpleArray<SimpleArray<GlyphLine>> m_lines;

@@ -2,6 +2,7 @@
 #include "rive/renderer/ore/ore_render_pass.hpp"
 #include "rive/renderer/ore/ore_pipeline.hpp"
 #include "ore_sampler_gl.hpp"
+#include "ore_texture_gl.hpp"
 #include "rive/refcnt.hpp"
 #include <cstdint>
 #include <vector>
@@ -82,7 +83,15 @@ private:
     bool known = false;
   };
   std::vector<UnitSampler> m_unitSamplers;
-  SamplerGL* pairedSampler(uint32_t group, uint32_t binding) const;
+  void bindUnitSampler(uint16_t unit, SamplerGL* sampler);
+  void bindUnitTexture(
+      uint16_t unit,
+      unsigned int target,
+      unsigned int texture);
+
+  // The first of a texture's paired samplers that compares, or that does not.
+  SamplerGL* pairedSampler(uint32_t group, uint32_t binding, bool comparison)
+      const;
 
   // Per draw, since any bound group can hold a view of the same texture.
   void applySampledLevels();
@@ -115,6 +124,7 @@ private:
   bool m_ownsFBO = false;
   bool m_ownsVAO = false;
   rcp<Pipeline> m_currentPipeline;
+  bool m_pipelineFailed = false;
   uint32_t m_viewportWidth = 0;
   uint32_t m_viewportHeight = 0;
   uint32_t m_maxSamplerSlot = 0;
@@ -128,5 +138,13 @@ private:
   uint32_t m_glStencilRef = 0;
   uint32_t m_glResolveCount = 0;
   GLResolveEntry m_glResolves[4];
+  // Each multisampled attachment, to resolve at finish() into the copy a
+  // shader reads, once it has one.
+  struct GLMultisampled
+  {
+    rcp<TextureGL> texture;
+    unsigned int point = 0; // GLenum
+  };
+  std::vector<GLMultisampled> m_glMultisampled;
 };
 } // namespace rive::ore

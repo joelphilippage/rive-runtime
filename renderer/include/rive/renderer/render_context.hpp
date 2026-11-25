@@ -113,11 +113,13 @@ public:
     // If nonzero, this forces depthStencil mode and specifies the number of
     // samples to use:
     //    0 => RenderContext chooses its preferred interlockMode
-    //    1 => depthStencil without MSAA
+    //    1 => depthStencil without antialiasing (neither MSAA nor inkbleed)
     //   >1 => MSAA via depthStencil
     uint32_t msaaSampleCount = 0;
-    // Use atomic mode (preferred) or depthStencil instead of
-    // rasterOrdering.
+    // Forces depthStencil mode, with paths antialiased by inkbleed. Overrides
+    // msaaSampleCount to 0 and forces clockwiseFillOverride.
+    bool enableInkbleed = false;
+    // Use atomic mode (preferred) or depthStencil instead of rasterOrdering.
     bool disableRasterOrdering = false;
     DitherMode ditherMode = DitherMode::interleavedGradientNoise;
     TriangulationThresholds triangulationThresholds;
@@ -142,10 +144,9 @@ public:
     // Override all paths' fill rules (winding or even/odd) to emulate
     // clockwiseAtomic mode.
     bool clockwiseFillOverride = false;
-    // When msaaSampleCount == 1 (depthStencil w/o MSAA), strokes get
-    // analytic antialiasing by bleeding out 1/2 pixel, regardless of the
-    // view matrix. (Fills are not antialiased yet.) Ignored otherwise.
-    bool inkbleedOverride = false;
+    // Alternate minimum inkbleed amount.
+    // NOTE: All inkbleed is ignored unless enableInkbleed is selected.
+    uint8_t inkbleedOverride = 0;
 #ifdef WITH_RIVE_TOOLS
     // Synthesize compilation failures to make sure the device handles them
     // gracefully. (e.g., by falling back on an uber shader or at least not
@@ -398,6 +399,11 @@ public:
   Factory* renderContext() override { return this; }
 
 private:
+  rcp<RenderImage> onMakeImageFromPixels(
+      uint32_t width,
+      uint32_t height,
+      Span<const uint8_t> rgbaPremul) override;
+
   friend class Draw;
   friend class PathDraw;
   friend class ImageRectDraw;
@@ -423,7 +429,7 @@ private:
   // LogicalFlush::LayoutCounters.
   struct ResourceAllocationCounts
   {
-    constexpr static int NUM_ELEMENTS = 20;
+    constexpr static int NUM_ELEMENTS = 19;
     using VecType = simd::gvec<size_t, NUM_ELEMENTS>;
 
     RIVE_ALWAYS_INLINE VecType toVec() const
@@ -447,7 +453,6 @@ private:
 
     size_t flushUniformBufferCount = 0;
     size_t pathBufferCount = 0;
-    size_t paintAuxBufferCount = 0;
     size_t contourBufferCount = 0;
     size_t virtualPatchBufferCount = 0;
     size_t gradSpanBufferCount = 0;
@@ -542,7 +547,6 @@ private:
 
   WriteOnlyMappedMemory<gpu::FlushUniforms> m_flushUniformData;
   WriteOnlyMappedMemory<gpu::PathData> m_pathData;
-  WriteOnlyMappedMemory<gpu::PaintAuxData> m_paintAuxData;
   WriteOnlyMappedMemory<gpu::ContourData> m_contourData;
   WriteOnlyMappedMemory<gpu::VirtualPatchData> m_virtualPatchData;
   WriteOnlyMappedMemory<gpu::GradientSpan> m_gradSpanData;
@@ -677,7 +681,7 @@ private:
     // allocated in the render context's various GPU buffers.
     struct ResourceCounters
     {
-      constexpr static int NUM_ELEMENTS = 9;
+      constexpr static int NUM_ELEMENTS = 10;
       using VecType = simd::gvec<size_t, NUM_ELEMENTS>;
 
       VecType toVec() const
@@ -698,10 +702,16 @@ private:
 
       ResourceCounters() = default;
 
+      size_t contourCount() const
+      {
+        return midpointFanContourCount + outerCubicContourCount;
+      }
+
       size_t midpointFanTessVertexCount = 0;
       size_t outerCubicTessVertexCount = 0;
       size_t pathCount = 0;
-      size_t contourCount = 0;
+      size_t midpointFanContourCount = 0;
+      size_t outerCubicContourCount = 0;
       size_t virtualPatchCount = 0;
       // lines, curves, lone joins, emulated caps, etc.
       size_t maxTessellatedSegmentCount = 0;
@@ -715,7 +725,6 @@ private:
     struct LayoutCounters
     {
       uint32_t pathPaddingCount = 0;
-      uint32_t paintAuxPaddingCount = 0;
       uint32_t contourPaddingCount = 0;
       uint32_t virtualPatchPaddingCount = 0;
       uint32_t gradSpanCount = 0;
@@ -813,26 +822,40 @@ private:
     // This method does not add the path to the draw list. The caller must
     // define that draw specifically with a separate call to
     // pushMidpointFanDraw() or pushOuterCubicsDraw().
-    [[nodiscard]] uint32_t pushPath(const PathDraw* draw, uint32_t zIndex);
+    [[nodiscard]] uint32_t pushPath(const PathDraw* draw);
 
     // Pushes a contour record to the GPU that references the given path.
     //
-    // "vertexIndex0" is the index within the tessellation where the first
-    // vertex of the contour resides. Shaders need this when the contour is
-    // closed.
+    // "vertexIndex0" indexes the tessellation texture and has a different
+    // meaning depending on interlockMode:
+    //
+    //   * non-depthStencil: Index of the contour's logical vertex zero. If the
+    //     contour is mirrored, this will be the final vertex in memory rather
+    //     than the first.
+    //
+    //   * depthStencil: Index of the first vertex in tessellation memory that
+    //     belongs to the contour, regardless of whether the contour is
+    //     mirrored.
     //
     // Returns a unique 16-bit "contourID" handle for this specific record.
-    // This ID may be or-ed with '*_CONTOUR_FLAG' bits from constants.glsl.
+    // This ID may be or-ed with TESS_FLAG bits from constants.glsl.
     [[nodiscard]] uint32_t pushContour(
+        uint32_t contourID,
         uint32_t pathID,
+        const gpu::ContourPathParams&,
+        uint8_t inkbleedComplement,
         Vec2D midpoint,
         bool isStroke,
         bool closed,
         uint32_t vertexIndex0);
 
-    // Writes padding vertices to the tessellation texture, with an invalid
-    // contour ID that is guaranteed to not be the same ID as any neighbors.
-    void pushPaddingVertices(uint32_t count, uint32_t tessLocation);
+    // Writes padding spokes to the tessellation texture.
+    // Their contour ID must be adjacent to their neighbors so that boundary
+    // flags let the vertex shader find the neighbor's ID with "spokeIdx - 1".
+    void pushPaddingSpokes(
+        uint32_t count,
+        uint32_t tessLocation,
+        uint32_t contourIDWithFlags);
 
     // Schedules barriers that will be issued immediately before the next
     // draw.
@@ -988,7 +1011,6 @@ private:
 
     // State computed during layout.
     uint32_t m_pathPaddingCount;
-    uint32_t m_paintAuxPaddingCount;
     uint32_t m_contourPaddingCount;
     uint32_t m_virtualPatchPaddingCount;
     uint32_t m_gradSpanPaddingCount;
@@ -1011,7 +1033,11 @@ private:
 
     // Most recent path and contour state.
     uint32_t m_currentPathID;
-    uint32_t m_currentContourID;
+
+    // Contour IDs for an entire flush are reserved up front and then pulled
+    // from here.
+    uint32_t m_nextMidpointFanContourID;
+    uint32_t m_nextOuterCubicContourID;
 
     // Atlas for offscreen feathering.
     std::unique_ptr<rive::RectanizerSkyline> m_featherAtlasRectanizer;
@@ -1054,11 +1080,16 @@ private:
     TessellationWriter(
         LogicalFlush* flush,
         uint32_t pathID,
+        const gpu::ContourPathParams&,
+        uint8_t inkbleedComplement,
         gpu::ContourDirections,
         uint32_t forwardTessVertexCount,
         uint32_t forwardTessLocation,
         uint32_t mirroredTessVertexCount = 0,
-        uint32_t mirroredTessLocation = 0);
+        uint32_t mirroredTessLocation = 0,
+        uint32_t nonEmptyContourCount = 0,
+        bool isOuterCubic = false,
+        bool isDepthStencil = false);
 
     ~TessellationWriter();
 
@@ -1085,7 +1116,8 @@ private:
         Vec2D midpoint,
         bool isStroke,
         bool closed,
-        uint32_t paddingVertexCount);
+        uint32_t paddingVertexCount,
+        uint32_t totalTessVertexCount); // Including padding.
 
     // Wites out (potentially wrapped) TessVertexSpan(s) that tessellate
     // a cubic curve & join at the current tessellation location(s).
@@ -1093,7 +1125,7 @@ private:
     //
     // The bottom 16 bits of contourIDWithFlags must match the most
     // recent contourID returned by pushContour(), but it may also have
-    // extra '*_CONTOUR_FLAG' bits from constants.glsl
+    // extra TESS_FLAG bits from constants.glsl
     //
     // An instance consists of a cubic curve with
     // "parametricSegmentCount + polarSegmentCount" segments, followed
@@ -1157,11 +1189,24 @@ private:
     LogicalFlush* const m_flush;
     WriteOnlyMappedMemory<gpu::TessVertexSpan>& m_tessSpanData;
     const uint32_t m_pathID;
+    const gpu::ContourPathParams m_pathParams;
+    const uint8_t m_inkbleedComplement;
     const gpu::ContourDirections m_contourDirections;
+    // depthStencil contours record their first vertex in memory, even when
+    // mirrored. (See pushContour().)
+    const bool m_isDepthStencil;
     uint32_t m_pathTessLocation;
     uint32_t m_pathMirroredTessLocation;
     // Padding to add to the next curve.
     uint32_t m_nextCubicPaddingVertexCount = 0;
+    // This path's contour IDs, reserved up front. (Mirrored paths step through
+    // them in reverse order, which preserves the invariant that depthStencil
+    // IDs increase with tessellation spoke address.)
+    uint32_t m_nextContourID;
+    uint32_t m_contourIDStep;
+    RIVE_DEBUG_CODE(uint32_t m_endContourID;)
+    bool m_wroteFirstCubicInContour = false;
+    uint32_t m_contourTessVerticesRemaining = 0;
     RIVE_DEBUG_CODE(uint32_t m_expectedPathTessEndLocation;)
     RIVE_DEBUG_CODE(uint32_t m_expectedPathMirroredTessEndLocation;)
   };

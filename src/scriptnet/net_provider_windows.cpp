@@ -17,6 +17,7 @@
 #include <ws2tcpip.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -54,17 +55,20 @@
 // check connects before it blocks; no request bytes follow. Through a
 // proxy the address is the proxy's, which WinHTTP announces by resolving
 // the proxy's name instead of the host's; what the proxy then reaches is
-// the proxy's to judge.
+// the proxy's to judge. The host's own rive-cloud endpoint is not checked,
+// so its requests keep no connection open, since WinHTTP pools connections
+// across sessions and reuses them unchecked.
 //
 // WinHTTP's status callback runs on its own threads and, for the request
-// whose call is in progress, may re-enter on the calling thread. Every
-// outcome is therefore reported from WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
-// which WinHTTP guarantees is the last callback for a handle and never
-// overlaps another. Ending an exchange, whatever the reason (policy, size,
-// timeout, the script), is recording why and closing its handle; a handle is
-// never closed while a frame on any thread is inside a WinHTTP call on it,
-// which WinHTTP forbids. No WinHTTP call is made with a lock held: the call
-// may deliver its completion before returning.
+// whose call is in progress, may re-enter on the calling thread. Headers and
+// body runs are reported as they arrive, and how an exchange ends from
+// WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, which WinHTTP guarantees is the
+// last callback for a handle and never overlaps another. Ending an exchange,
+// whatever the reason (policy, timeout, the script), is recording why and
+// closing its handle; a handle is never closed while a frame on any thread
+// is inside a WinHTTP call on it, which WinHTTP forbids. No WinHTTP call is
+// made with a lock held: the call may deliver its completion before
+// returning.
 
 using namespace rive;
 using namespace rive::scriptnet;
@@ -74,6 +78,15 @@ namespace
 using Clock = std::chrono::steady_clock;
 
 constexpr DWORD kReadChunkBytes = 64 * 1024;
+
+// The body read looping on this thread, and whether a run that completed
+// inside it asked for the next.
+struct ReadLoop
+{
+  const void* request;
+  bool owed;
+};
+thread_local ReadLoop* t_readLoop = nullptr;
 
 std::wstring toWide(const std::string& utf8)
 {
@@ -289,26 +302,6 @@ void parseHeaders(const std::wstring& raw, HttpHeaders* headers)
   }
 }
 
-// HEAD answers and null body statuses carry no body, whatever their
-// Content-Length says about the resource.
-bool expectsBody(bool head, uint16_t status)
-{
-  if (head)
-  {
-    return false;
-  }
-  switch (status)
-  {
-    case 101:
-    case 103:
-    case 204:
-    case 205:
-    case 304:
-      return false;
-  }
-  return true;
-}
-
 bool isRedirect(uint16_t status)
 {
   return status == 301 || status == 302 || status == 303 || status == 307 ||
@@ -390,29 +383,38 @@ class Request;
 
 // What the provider and its requests share. Each side holds it, since a
 // request's last callback can arrive after the provider is gone. The
-// session lives here because closing it invalidates every request under
+// sessions live here because closing one invalidates every request under
 // it, pending ones included: whichever of the provider and the last request
-// finishes second closes it.
+// finishes second closes them.
 struct Registry : public RefCnt<Registry>
 {
   std::mutex mutex;
   HINTERNET session = nullptr;
+  // The host's own requests go out unchecked here, over HTTP/1.1 without
+  // keep-alive, so they leave no connection a script's request could reuse.
+  HINTERNET hostSession = nullptr;
   std::unordered_map<RequestId, rcp<Request>> requests;
   // Wakes the watchdog for a new deadline, and to stop.
   std::condition_variable wake;
-  // The provider is gone; the last request out closes the session.
+  // The provider is gone; the last request out closes the sessions.
   bool stopping = false;
 
-  // With the mutex held: the session, once the provider is gone and no
+  // With the mutex held: the sessions, once the provider is gone and no
   // request remains, for the caller to close with the mutex released.
-  HINTERNET takeSessionIfDone()
+  std::vector<HINTERNET> takeSessionsIfDone()
   {
-    if (!stopping || !requests.empty() || session == nullptr)
+    std::vector<HINTERNET> done;
+    if (stopping && requests.empty())
     {
-      return nullptr;
+      for (HINTERNET* each : {&session, &hostSession})
+      {
+        if (*each != nullptr)
+        {
+          done.push_back(*each);
+          *each = nullptr;
+        }
+      }
     }
-    HINTERNET done = session;
-    session = nullptr;
     return done;
   }
 };
@@ -439,11 +441,14 @@ public:
       , m_id(id)
       , m_hop(request)
       , m_deadline(Clock::now() + std::chrono::milliseconds(request.timeoutMs))
-      , m_maxBodyBytes(limits.maxResponseBodyBytes)
       , m_allowLocalAddresses(limits.allowLocalAddresses)
   {}
 
-  Clock::time_point deadline() const { return m_deadline; }
+  // Never, once scriptnet says the timeout no longer covers the body.
+  Clock::time_point deadline() const
+  {
+    return m_untimed ? Clock::time_point::max() : m_deadline;
+  }
 
   bool closing()
   {
@@ -462,6 +467,37 @@ public:
   // Any thread. Ends the exchange with `error`, which the closing callback
   // reports instead of the cancellation it causes. The first reason wins.
   void stop(NetError error) { settle(false, &error); }
+
+  // Any thread. The script's timeout, which leaves alone a body scriptnet
+  // no longer times.
+  void timeOut()
+  {
+    NetError error{NetErrorCode::Timeout, "no response before the timeout"};
+    settle(false, &error, true);
+  }
+
+  // Any thread. Reads on if the body waited for room, or tells the run being
+  // handed over not to wait.
+  void resume()
+  {
+    CallGuard guard(this);
+    if (!guard.held())
+    {
+      return;
+    }
+    HINTERNET handle = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      m_resumed = true;
+      if (!m_paused)
+      {
+        return;
+      }
+      m_paused = false;
+      handle = m_request;
+    }
+    readOn(handle);
+  }
 
   // Any thread. The script or the host gave up; the outcome is dropped.
   void abort() { settle(false, nullptr); }
@@ -506,6 +542,9 @@ public:
         break;
       case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
         request->onHeaders(handle);
+        break;
+      case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+        request->onAvailable(handle, *static_cast<DWORD*>(info));
         break;
       case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
         request->onRead(handle, length);
@@ -575,12 +614,12 @@ private:
   // reason recorded is the one reported. The handle is closed here unless
   // a frame is inside a WinHTTP call on it, or there is none at the
   // moment; then that frame, or the one opening the next, closes it.
-  void settle(bool completed, const NetError* error)
+  void settle(bool completed, const NetError* error, bool timedOnly = false)
   {
     HINTERNET toClose = nullptr;
     {
       std::lock_guard<std::mutex> lock(m_mutex);
-      if (m_closing)
+      if (m_closing || (timedOnly && m_untimed))
       {
         return;
       }
@@ -684,6 +723,10 @@ private:
     }
 
     DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+    if (m_hop.hostChosen)
+    {
+      disabled |= WINHTTP_DISABLE_KEEP_ALIVE;
+    }
     DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
     // Redirects are this file's to follow; see the top.
     DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -789,13 +832,13 @@ private:
   // Leaves the registry: the exchange is over.
   void forget()
   {
-    HINTERNET session = nullptr;
+    std::vector<HINTERNET> sessions;
     {
       std::lock_guard<std::mutex> lock(m_registry->mutex);
       m_registry->requests.erase(m_id);
-      session = m_registry->takeSessionIfDone();
+      sessions = m_registry->takeSessionsIfDone();
     }
-    if (session != nullptr)
+    for (HINTERNET session : sessions)
     {
       WinHttpCloseHandle(session);
     }
@@ -813,7 +856,7 @@ private:
   // before the request goes out.
   void onConnecting(const wchar_t* address)
   {
-    if (m_proxied || m_allowLocalAddresses)
+    if (m_proxied || m_allowLocalAddresses || m_hop.hostChosen)
     {
       return;
     }
@@ -893,31 +936,55 @@ private:
       return;
     }
 
-    // Without a body to expect, the length is no reason to stop or reserve;
-    // onRead still counts what does arrive.
-    if (expectsBody(m_hop.method == "HEAD", response.status))
     {
-      const std::string* length = findHeader(
-          response.headers,
-          "content-length");
-      unsigned long long expected = length == nullptr ? 0
-                                                      : std::strtoull(
-                                                            length->c_str(),
-                                                            nullptr,
-                                                            10);
-      if (expected > m_maxBodyBytes)
+      // Held across respond(), so the timeout sees its answer with it.
+      std::lock_guard<std::mutex> lock(m_mutex);
+      if (m_closing)
       {
-        stop(
-            {NetErrorCode::TooLarge,
-             "the response body is larger than " +
-                 std::to_string(m_maxBodyBytes) + " bytes"});
         return;
       }
-      m_body.reserve((size_t)expected);
+      m_untimed = !respond(m_id, std::move(response));
     }
-    m_response = std::move(response);
+    if (m_untimed)
+    {
+      // As in a browser, nothing times such a body's reads; 0 waits forever.
+      int timeout = (int)m_hop.timeoutMs;
+      WinHttpSetTimeouts(handle, timeout, timeout, timeout, 0);
+    }
     m_chunk.resize(kReadChunkBytes);
-    if (!WinHttpReadData(handle, m_chunk.data(), kReadChunkBytes, nullptr))
+    readOn(handle);
+  }
+
+  // Asks for the body's next run. Runs that complete on this thread call back
+  // inside the ask, so the loop asks again rather than nesting deeper.
+  void readOn(HINTERNET handle)
+  {
+    if (t_readLoop != nullptr && t_readLoop->request == this)
+    {
+      t_readLoop->owed = true;
+      return;
+    }
+    ReadLoop loop{this, true};
+    ReadLoop* outer = t_readLoop;
+    t_readLoop = &loop;
+    while (loop.owed && !closing())
+    {
+      loop.owed = false;
+      if (!WinHttpQueryDataAvailable(handle, nullptr))
+      {
+        stop({NetErrorCode::Network, errorMessage(GetLastError())});
+      }
+    }
+    t_readLoop = outer;
+  }
+
+  // Reads only what arrived, since WinHttpReadData waits to fill its buffer.
+  // None available is not yet the end; a read of nothing is.
+  void onAvailable(HINTERNET handle, DWORD available)
+  {
+    DWORD size = available == 0 ? kReadChunkBytes
+                                : std::min(available, kReadChunkBytes);
+    if (!WinHttpReadData(handle, m_chunk.data(), size, nullptr))
     {
       stop({NetErrorCode::Network, errorMessage(GetLastError())});
     }
@@ -930,19 +997,22 @@ private:
       settle(true, nullptr);
       return;
     }
-    if (m_body.size() + length > m_maxBodyBytes)
     {
-      stop(
-          {NetErrorCode::TooLarge,
-           "the response body is larger than " +
-               std::to_string(m_maxBodyBytes) + " bytes"});
-      return;
+      // Only an ask to carry on that comes from here on is about this run.
+      std::lock_guard<std::mutex> lock(m_mutex);
+      m_resumed = false;
     }
-    m_body.insert(m_body.end(), m_chunk.begin(), m_chunk.begin() + length);
-    if (!WinHttpReadData(handle, m_chunk.data(), kReadChunkBytes, nullptr))
+    if (!receive(m_id, m_chunk.data(), length))
     {
-      stop({NetErrorCode::Network, errorMessage(GetLastError())});
+      // scriptnet wants no more yet, unless it has since asked to carry on.
+      std::lock_guard<std::mutex> lock(m_mutex);
+      if (!m_resumed)
+      {
+        m_paused = true;
+        return;
+      }
     }
+    readOn(handle);
   }
 
   void onError(DWORD code)
@@ -991,13 +1061,11 @@ private:
     bool failed;
     bool completed;
     NetError error;
-    HttpResponse response;
     {
       std::lock_guard<std::mutex> lock(m_mutex);
       failed = m_failed;
       completed = m_completed;
       error = std::move(m_error);
-      response = std::move(m_response);
     }
     if (failed)
     {
@@ -1005,8 +1073,7 @@ private:
     }
     else if (completed)
     {
-      response.body = std::move(m_body);
-      complete(m_id, std::move(response));
+      finish(m_id);
     }
     else
     {
@@ -1022,7 +1089,6 @@ private:
   HttpRequest m_hop;
   uint32_t m_hops = 0;
   Clock::time_point m_deadline;
-  uint32_t m_maxBodyBytes;
   bool m_allowLocalAddresses;
 
   // Only the callback thread of the moment touches these; WinHTTP never
@@ -1032,8 +1098,8 @@ private:
   // proxy, which it resolves instead.
   std::wstring m_hopHost;
   bool m_proxied = false;
+  // The run being read.
   std::vector<uint8_t> m_chunk;
-  std::vector<uint8_t> m_body;
 
   std::mutex m_mutex;
   // The hop's handle, from its creation to its closing callback.
@@ -1049,7 +1115,13 @@ private:
   bool m_failed = false;
   NetError m_error;
   bool m_completed = false;
-  HttpResponse m_response;
+  // scriptnet said the script's timeout no longer covers the body. Set with
+  // m_mutex held; the watchdog reads it without.
+  std::atomic<bool> m_untimed{false};
+  // No read is out because scriptnet asked for no more of the body yet, and
+  // whether it has asked to carry on since the run now being handed over.
+  bool m_paused = false;
+  bool m_resumed = false;
 };
 
 class WindowsProvider : public Provider
@@ -1057,56 +1129,8 @@ class WindowsProvider : public Provider
 public:
   WindowsProvider() : m_registry(make_rcp<Registry>())
   {
-    // The system's proxy settings, as the other transports use, found the
-    // way Windows 8.1 and later recommend; older WinHTTP falls back to its
-    // own machine-wide setting.
-    HINTERNET session = WinHttpOpen(
-        L"Rive",
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        nullptr,
-        nullptr,
-        WINHTTP_FLAG_ASYNC);
-    if (session == nullptr)
-    {
-      session = WinHttpOpen(
-          L"Rive",
-          WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-          nullptr,
-          nullptr,
-          WINHTTP_FLAG_ASYNC);
-    }
-    if (session != nullptr)
-    {
-      // Browsers and NSURLSession hand scripts decoded bodies too.
-      DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
-      WinHttpSetOption(
-          session,
-          WINHTTP_OPTION_DECOMPRESSION,
-          &decompression,
-          sizeof(decompression));
-      // HTTP/2 where the server offers it, as NSURLSession; older WinHTTP
-      // declines the option and stays on HTTP/1.1.
-      DWORD protocols = WINHTTP_PROTOCOL_FLAG_HTTP2;
-      WinHttpSetOption(
-          session,
-          WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
-          &protocols,
-          sizeof(protocols));
-
-      if (WinHttpSetStatusCallback(
-              session,
-              &Request::onStatus,
-              WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS |
-                  WINHTTP_CALLBACK_FLAG_HANDLES |
-                  WINHTTP_CALLBACK_STATUS_RESOLVING_NAME |
-                  WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER,
-              0) == WINHTTP_INVALID_STATUS_CALLBACK)
-      {
-        WinHttpCloseHandle(session);
-        session = nullptr;
-      }
-    }
-    m_registry->session = session;
+    m_registry->session = openSession(true);
+    m_registry->hostSession = openSession(false);
     m_watchdog = std::thread([registry = m_registry] { watch(registry); });
   }
 
@@ -1114,9 +1138,9 @@ public:
   {
     // Requests still out answer with a cancellation, which no one is
     // listening for. Their closing callbacks keep the registry alive, and
-    // the last of them closes the session; with none out, it goes now.
+    // the last of them closes the sessions; with none out, they go now.
     std::vector<rcp<Request>> requests;
-    HINTERNET session = nullptr;
+    std::vector<HINTERNET> sessions;
     {
       std::lock_guard<std::mutex> lock(m_registry->mutex);
       m_registry->stopping = true;
@@ -1124,9 +1148,9 @@ public:
       {
         requests.push_back(entry.second);
       }
-      session = m_registry->takeSessionIfDone();
+      sessions = m_registry->takeSessionsIfDone();
     }
-    if (session != nullptr)
+    for (HINTERNET session : sessions)
     {
       WinHttpCloseHandle(session);
     }
@@ -1141,9 +1165,10 @@ public:
 
   void start(RequestId id, const HttpRequest& request) override
   {
-    // The session is fixed from the constructor until the registry closes
-    // it, which only happens once this provider is gone.
-    HINTERNET session = m_registry->session;
+    // The sessions are fixed from the constructor until the registry closes
+    // them, which only happens once this provider is gone.
+    HINTERNET session = request.hostChosen ? m_registry->hostSession
+                                           : m_registry->session;
     if (session == nullptr)
     {
       fail(id, {NetErrorCode::Network, "WinHTTP is unavailable"});
@@ -1179,9 +1204,81 @@ public:
     }
   }
 
+  void resume(RequestId id) override
+  {
+    rcp<Request> entry;
+    {
+      std::lock_guard<std::mutex> lock(m_registry->mutex);
+      auto it = m_registry->requests.find(id);
+      if (it != m_registry->requests.end())
+      {
+        entry = it->second;
+      }
+    }
+    if (entry != nullptr)
+    {
+      entry->resume();
+    }
+  }
+
 private:
+  static HINTERNET openSession(bool http2)
+  {
+    // The system's proxy settings, as the other transports use, found the
+    // way Windows 8.1 and later recommend; older WinHTTP falls back to its
+    // own machine-wide setting.
+    HINTERNET session = WinHttpOpen(
+        L"Rive",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        nullptr,
+        nullptr,
+        WINHTTP_FLAG_ASYNC);
+    if (session == nullptr)
+    {
+      session = WinHttpOpen(
+          L"Rive",
+          WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+          nullptr,
+          nullptr,
+          WINHTTP_FLAG_ASYNC);
+    }
+    if (session != nullptr)
+    {
+      // Browsers and NSURLSession hand scripts decoded bodies too.
+      DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
+      WinHttpSetOption(
+          session,
+          WINHTTP_OPTION_DECOMPRESSION,
+          &decompression,
+          sizeof(decompression));
+      // HTTP/2 where the server offers it, as NSURLSession, or set off, since
+      // services default to it. Older WinHTTP declines and stays on HTTP/1.1.
+      DWORD protocols = http2 ? WINHTTP_PROTOCOL_FLAG_HTTP2 : 0;
+      WinHttpSetOption(
+          session,
+          WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+          &protocols,
+          sizeof(protocols));
+
+      if (WinHttpSetStatusCallback(
+              session,
+              &Request::onStatus,
+              WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS |
+                  WINHTTP_CALLBACK_FLAG_HANDLES |
+                  WINHTTP_CALLBACK_STATUS_RESOLVING_NAME |
+                  WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER,
+              0) == WINHTTP_INVALID_STATUS_CALLBACK)
+      {
+        WinHttpCloseHandle(session);
+        session = nullptr;
+      }
+    }
+    return session;
+  }
+
   // WinHTTP's timeouts are per phase; the script's covers the whole
-  // exchange, so a thread stops whatever outlives its deadline.
+  // exchange, or only the wait for the response when its body is read as it
+  // arrives, so a thread stops whatever outlives its deadline.
   static void watch(rcp<Registry> registry)
   {
     std::unique_lock<std::mutex> lock(registry->mutex);
@@ -1211,8 +1308,7 @@ private:
         lock.unlock();
         for (const rcp<Request>& request : expired)
         {
-          request->stop(
-              {NetErrorCode::Timeout, "no response before the timeout"});
+          request->timeOut();
         }
         lock.lock();
         continue;

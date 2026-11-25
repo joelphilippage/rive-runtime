@@ -161,6 +161,7 @@ enum class Key : uint16_t
 
 class Artboard;
 class Core;
+class FocusNode;
 
 class Focusable
 {
@@ -185,7 +186,7 @@ public:
   /// The capture phase of a key event, offered root first along the path to
   /// the primary focus before keyInput bubbles back out. Returning true
   /// claims the key: nothing deeper sees its capture phase and the bubble
-  /// never runs. Only reached on nodes flagged capturesKeyInput.
+  /// never runs. Only reached on nodes flagged capturesInput.
   virtual bool captureKeyInput(
       Key value,
       KeyModifiers modifiers,
@@ -194,6 +195,12 @@ public:
   {
     return false;
   }
+
+  /// The capture phase of text input, offered the same way as
+  /// captureKeyInput, before textInput bubbles. Returning true claims the
+  /// text, so a TextInput under it never inserts it. Only reached on nodes
+  /// flagged capturesInput.
+  virtual bool captureTextInput(const std::string& text) { return false; }
 
   /// Fills outText with the currently selected text within this focusable.
   /// Returns true when this focusable handled the request and the focus
@@ -239,6 +246,19 @@ public:
   /// Whether a primary press landing outside this focusable takes focus
   /// away from it, as a platform text field blurs on an outside click.
   virtual bool blursOnOutsidePress() const { return false; }
+
+  /// Whether this counts as focus content of its own (see
+  /// FocusManager::hasFocusableContent). False for one that only backs a
+  /// structural scope.
+  virtual bool isFocusContent() const { return true; }
+
+  /// Asked of the Focusable backing a scope about a child of that scope
+  /// that holds no focus nodes. True when the child stands for content that
+  /// isn't built yet and may hold focus stops once it is: a row of a
+  /// virtualized list scrolled out of its window. With [begin], also start
+  /// bringing that content in (scroll it into the window); focus traversal
+  /// then waits for it rather than skipping the child.
+  virtual bool revealFocusChild(FocusNode* child, bool begin) { return false; }
 
   /// Whether a point in root artboard space lands on this focusable.
   virtual bool hitTestFocusable(const Vec2D& rootPosition)

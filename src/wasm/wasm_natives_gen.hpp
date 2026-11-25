@@ -328,6 +328,14 @@ uint32_t artboardDrawableStringImpl(WasmScriptingVM* vm, uint32_t drawable, uint
 #ifdef WITH_RIVE_TOOLS
 uint32_t artboardDrawablePropertiesImpl(WasmScriptingVM* vm, uint32_t drawable, char* out, uint32_t outCount);
 #endif
+uint32_t artboardNodeRefImpl(WasmScriptingVM* vm, uint32_t object, uint32_t id, uint32_t type_key);
+uint32_t artboardNodeLiveImpl(WasmScriptingVM* vm, uint32_t node);
+uint32_t artboardHostArtboardImpl(WasmScriptingVM* vm, uint32_t object);
+uint32_t artboardHostNodeImpl(WasmScriptingVM* vm, uint32_t object);
+uint32_t artboardNodeNameImpl(WasmScriptingVM* vm, uint32_t node, char* out, uint32_t outCount);
+uint32_t artboardNodeFindImpl(WasmScriptingVM* vm, uint32_t node, const char* name, uint32_t length);
+void artboardNodeArtboardMetricsImpl(WasmScriptingVM* vm, uint32_t node, float* out, uint32_t outCount);
+void artboardNodeBoundsImpl(WasmScriptingVM* vm, uint32_t node, uint32_t world, float* out, uint32_t outCount);
 uint32_t audioSourceImpl(WasmScriptingVM* vm, uint32_t object, const char* name, uint32_t nameLength);
 void audioSourceReleaseImpl(WasmScriptingVM* vm, uint32_t source);
 float audioSourceDurationImpl(WasmScriptingVM* vm, uint32_t source);
@@ -469,6 +477,7 @@ void imageReleaseImpl(WasmScriptingVM* vm, uint32_t image);
 uint32_t imageDecodeImpl(WasmScriptingVM* vm, const uint8_t* bytes, uint32_t byteCount, uint32_t token);
 void imageDecodeCancelImpl(WasmScriptingVM* vm, uint32_t token);
 uint32_t imageLoadImpl(WasmScriptingVM* vm, const uint8_t* bytes, uint32_t byteCount);
+uint32_t imageFromPixelsImpl(WasmScriptingVM* vm, uint32_t width, uint32_t height, const uint8_t* pixels, uint32_t byteCount);
 uint32_t fontFromAssetImpl(WasmScriptingVM* vm, uint32_t object, const char* name, uint32_t length);
 #ifdef WITH_RIVE_TEXT
 uint32_t fontDecodeImpl(WasmScriptingVM* vm, const uint8_t* bytes, uint32_t byteCount);
@@ -499,6 +508,9 @@ void textReleaseImpl(WasmScriptingVM* vm, uint32_t text);
 void textAppendImpl(WasmScriptingVM* vm, uint32_t text, const char* chars, uint32_t length, uint32_t font, uint32_t paint, float size, float lineHeight, float letterSpacing, uint32_t foreground);
 #endif
 #ifdef WITH_RIVE_TEXT
+void textSetMarksImpl(WasmScriptingVM* vm, uint32_t text, uint32_t highlight, uint32_t underline, uint32_t strikethrough);
+#endif
+#ifdef WITH_RIVE_TEXT
 void textClearImpl(WasmScriptingVM* vm, uint32_t text);
 #endif
 #ifdef WITH_RIVE_TEXT
@@ -506,6 +518,9 @@ void textLayoutImpl(WasmScriptingVM* vm, uint32_t text, const rive_text_layout_d
 #endif
 #ifdef WITH_RIVE_TEXT
 void textDrawImpl(WasmScriptingVM* vm, uint32_t text, uint32_t renderer, uint32_t paint);
+#endif
+#ifdef WITH_RIVE_TEXT
+void textDrawLinesImpl(WasmScriptingVM* vm, uint32_t text, uint32_t renderer, uint32_t first, uint32_t last, uint32_t paint);
 #endif
 #ifdef WITH_RIVE_TEXT
 void textBoundsImpl(WasmScriptingVM* vm, uint32_t text, float* out, uint32_t outCount);
@@ -550,7 +565,13 @@ void rendererDrawImageMeshImpl(WasmScriptingVM* vm, uint32_t renderer, uint32_t 
 void rendererDrawImageMeshInstancedImpl(WasmScriptingVM* vm, uint32_t renderer, uint32_t image, uint32_t sampler, uint32_t vertexBuffer, uint32_t uvBuffer, uint32_t indexBuffer, uint32_t instances);
 uint32_t netFetchImpl(WasmScriptingVM* vm, const uint8_t* request, uint32_t requestCount, uint32_t token);
 void netFetchCancelImpl(WasmScriptingVM* vm, uint32_t token);
+uint32_t netBodyReadImpl(WasmScriptingVM* vm, uint32_t token);
+uint32_t netBodyTakeImpl(WasmScriptingVM* vm, uint32_t token, uint8_t* out, uint32_t outByteCount);
+uint32_t netBodyBlobImpl(WasmScriptingVM* vm, uint32_t token);
+void netBodyUnwaitImpl(WasmScriptingVM* vm, uint32_t token);
+void netBodyCancelImpl(WasmScriptingVM* vm, uint32_t token);
 uint32_t fileDecodeImpl(WasmScriptingVM* vm, const uint8_t* bytes, uint32_t byteCount, uint32_t* statusOut, uint32_t statusCount);
+uint32_t fileDecodeBlobImpl(WasmScriptingVM* vm, uint32_t blob, uint32_t* statusOut, uint32_t statusCount);
 void fileReleaseImpl(WasmScriptingVM* vm, uint32_t file);
 uint32_t fileArtboardCountImpl(WasmScriptingVM* vm, uint32_t file);
 uint32_t fileArtboardNameImpl(WasmScriptingVM* vm, uint32_t file, uint32_t index, char* buffer, uint32_t capacity);
@@ -561,6 +582,7 @@ uint32_t fileBindableDataImpl(WasmScriptingVM* vm, uint32_t bindable);
 uint32_t fileHostBindableImpl(WasmScriptingVM* vm, uint32_t object, const char* name, uint32_t nameLength, uint32_t useDefault);
 uint32_t fileBindableEqualImpl(WasmScriptingVM* vm, uint32_t a, uint32_t b);
 uint32_t fileBindableIdentityImpl(WasmScriptingVM* vm, uint32_t bindable);
+uint32_t fileArtboardImpl(WasmScriptingVM* vm, uint32_t file, const char* name, uint32_t nameLength, uint32_t useDefault);
 uint32_t lanesStartImpl(WasmScriptingVM* vm, uint32_t kind, uint32_t entry, const uint8_t* input, uint32_t inputByteCount, const uint32_t* holds, uint32_t holdCount);
 uint32_t lanesStateImpl(WasmScriptingVM* vm, uint32_t lane);
 uint32_t lanesFailedImpl(WasmScriptingVM* vm, uint32_t lane, char* buffer, uint32_t capacity);
@@ -611,7 +633,7 @@ uint32_t sharedRetainImpl(WasmScriptingVM* vm, uint32_t object);
 void sharedReleaseImpl(WasmScriptingVM* vm, uint32_t object);
 
 // What rt.features answers, and what a booting module is told.
-constexpr uint32_t kHostFeatures = 0x3u;
+constexpr uint32_t kHostFeatures = 0x7u;
 
 #ifndef __EMSCRIPTEN__
 void rtLog(wasm_exec_env_t env, int32_t level, const char* message, uint32_t length)
@@ -1364,6 +1386,55 @@ uint32_t artboardDrawableProperties(wasm_exec_env_t env, uint32_t drawable, char
     return artboardDrawablePropertiesImpl(vm, drawable, out, outCount);
 }
 #endif
+uint32_t artboardNodeRef(wasm_exec_env_t env, uint32_t object, uint32_t id, uint32_t type_key)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    return artboardNodeRefImpl(vm, object, id, type_key);
+}
+uint32_t artboardNodeLive(wasm_exec_env_t env, uint32_t node)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    return artboardNodeLiveImpl(vm, node);
+}
+uint32_t artboardHostArtboard(wasm_exec_env_t env, uint32_t object)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    return artboardHostArtboardImpl(vm, object);
+}
+uint32_t artboardHostNode(wasm_exec_env_t env, uint32_t object)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    return artboardHostNodeImpl(vm, object);
+}
+uint32_t artboardNodeName(wasm_exec_env_t env, uint32_t node, char* out, uint32_t outCount)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    return artboardNodeNameImpl(vm, node, out, outCount);
+}
+uint32_t artboardNodeFind(wasm_exec_env_t env, uint32_t node, const char* name, uint32_t length)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    WasmStringArg nameUtf8(vm, name, length);
+    return artboardNodeFindImpl(vm, node, nameUtf8.data(), nameUtf8.size());
+}
+void artboardNodeArtboardMetrics(wasm_exec_env_t env, uint32_t node, float* out, uint32_t outCount)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    if (outCount != 0 && !wasm_runtime_validate_native_addr(wasm_runtime_get_module_inst(env), (void*)out, (uint64_t)outCount * 4))
+    {
+        return;
+    }
+    artboardNodeArtboardMetricsImpl(vm, node, out, outCount);
+}
+void artboardNodeBounds(wasm_exec_env_t env, uint32_t node, uint32_t world, float* out, uint32_t outCount)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    if (outCount != 0 && !wasm_runtime_validate_native_addr(wasm_runtime_get_module_inst(env), (void*)out, (uint64_t)outCount * 4))
+    {
+        return;
+    }
+    artboardNodeBoundsImpl(vm, node, world, out, outCount);
+}
 uint32_t audioSource(wasm_exec_env_t env, uint32_t object, const char* name, uint32_t nameLength)
 {
     WasmScriptingVM* vm = vmFromEnv(env);
@@ -2130,6 +2201,11 @@ uint32_t imageLoad(wasm_exec_env_t env, const uint8_t* bytes, uint32_t byteCount
     WasmScriptingVM* vm = vmFromEnv(env);
     return imageLoadImpl(vm, bytes, byteCount);
 }
+uint32_t imageFromPixels(wasm_exec_env_t env, uint32_t width, uint32_t height, const uint8_t* pixels, uint32_t byteCount)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    return imageFromPixelsImpl(vm, width, height, pixels, byteCount);
+}
 uint32_t fontFromAsset(wasm_exec_env_t env, uint32_t object, const char* name, uint32_t length)
 {
     WasmScriptingVM* vm = vmFromEnv(env);
@@ -2254,6 +2330,13 @@ void textAppend(wasm_exec_env_t env, uint32_t text, const char* chars, uint32_t 
 }
 #endif
 #ifdef WITH_RIVE_TEXT
+void textSetMarks(wasm_exec_env_t env, uint32_t text, uint32_t highlight, uint32_t underline, uint32_t strikethrough)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    textSetMarksImpl(vm, text, highlight, underline, strikethrough);
+}
+#endif
+#ifdef WITH_RIVE_TEXT
 void textClear(wasm_exec_env_t env, uint32_t text)
 {
     WasmScriptingVM* vm = vmFromEnv(env);
@@ -2272,6 +2355,13 @@ void textDraw(wasm_exec_env_t env, uint32_t text, uint32_t renderer, uint32_t pa
 {
     WasmScriptingVM* vm = vmFromEnv(env);
     textDrawImpl(vm, text, renderer, paint);
+}
+#endif
+#ifdef WITH_RIVE_TEXT
+void textDrawLines(wasm_exec_env_t env, uint32_t text, uint32_t renderer, uint32_t first, uint32_t last, uint32_t paint)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    textDrawLinesImpl(vm, text, renderer, first, last, paint);
 }
 #endif
 #ifdef WITH_RIVE_TEXT
@@ -2450,6 +2540,31 @@ void netFetchCancel(wasm_exec_env_t env, uint32_t token)
     WasmScriptingVM* vm = vmFromEnv(env);
     netFetchCancelImpl(vm, token);
 }
+uint32_t netBodyRead(wasm_exec_env_t env, uint32_t token)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    return netBodyReadImpl(vm, token);
+}
+uint32_t netBodyTake(wasm_exec_env_t env, uint32_t token, uint8_t* out, uint32_t outByteCount)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    return netBodyTakeImpl(vm, token, out, outByteCount);
+}
+uint32_t netBodyBlob(wasm_exec_env_t env, uint32_t token)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    return netBodyBlobImpl(vm, token);
+}
+void netBodyUnwait(wasm_exec_env_t env, uint32_t token)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    netBodyUnwaitImpl(vm, token);
+}
+void netBodyCancel(wasm_exec_env_t env, uint32_t token)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    netBodyCancelImpl(vm, token);
+}
 uint32_t fileDecode(wasm_exec_env_t env, const uint8_t* bytes, uint32_t byteCount, uint32_t* statusOut, uint32_t statusCount)
 {
     WasmScriptingVM* vm = vmFromEnv(env);
@@ -2458,6 +2573,15 @@ uint32_t fileDecode(wasm_exec_env_t env, const uint8_t* bytes, uint32_t byteCoun
         return {};
     }
     return fileDecodeImpl(vm, bytes, byteCount, statusOut, statusCount);
+}
+uint32_t fileDecodeBlob(wasm_exec_env_t env, uint32_t blob, uint32_t* statusOut, uint32_t statusCount)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    if (statusCount != 0 && !wasm_runtime_validate_native_addr(wasm_runtime_get_module_inst(env), (void*)statusOut, (uint64_t)statusCount * 4))
+    {
+        return {};
+    }
+    return fileDecodeBlobImpl(vm, blob, statusOut, statusCount);
 }
 void fileRelease(wasm_exec_env_t env, uint32_t file)
 {
@@ -2510,6 +2634,12 @@ uint32_t fileBindableIdentity(wasm_exec_env_t env, uint32_t bindable)
 {
     WasmScriptingVM* vm = vmFromEnv(env);
     return fileBindableIdentityImpl(vm, bindable);
+}
+uint32_t fileArtboard(wasm_exec_env_t env, uint32_t file, const char* name, uint32_t nameLength, uint32_t useDefault)
+{
+    WasmScriptingVM* vm = vmFromEnv(env);
+    WasmStringArg nameUtf8(vm, name, nameLength);
+    return fileArtboardImpl(vm, file, nameUtf8.data(), nameUtf8.size(), useDefault);
 }
 uint32_t lanesStart(wasm_exec_env_t env, uint32_t kind, uint32_t entry, const uint8_t* input, uint32_t inputByteCount, const uint32_t* holds, uint32_t holdCount)
 {
@@ -2903,6 +3033,14 @@ NativeSymbol kArtboardNatives[] = {
 #ifdef WITH_RIVE_TOOLS
     {"drawable_properties", (void*)artboardDrawableProperties, "(i*~)i", nullptr},
 #endif
+    {"node_ref", (void*)artboardNodeRef, "(iii)i", nullptr},
+    {"node_live", (void*)artboardNodeLive, "(i)i", (void*)&wasm_runtime_rive_leaf_native},
+    {"host_artboard", (void*)artboardHostArtboard, "(i)i", nullptr},
+    {"host_node", (void*)artboardHostNode, "(i)i", nullptr},
+    {"node_name", (void*)artboardNodeName, "(i*~)i", nullptr},
+    {"node_find", (void*)artboardNodeFind, "(i*~)i", nullptr},
+    {"node_artboard_metrics", (void*)artboardNodeArtboardMetrics, "(i*~)", nullptr},
+    {"node_bounds", (void*)artboardNodeBounds, "(ii*~)", (void*)&wasm_runtime_rive_leaf_native},
 };
 
 NativeSymbol kAudioNatives[] = {
@@ -3077,6 +3215,7 @@ NativeSymbol kImageNatives[] = {
     {"decode", (void*)imageDecode, "(*~i)i", nullptr},
     {"decode_cancel", (void*)imageDecodeCancel, "(i)", nullptr},
     {"load", (void*)imageLoad, "(*~)i", nullptr},
+    {"from_pixels", (void*)imageFromPixels, "(ii*~)i", nullptr},
 };
 
 NativeSymbol kFontNatives[] = {
@@ -3113,6 +3252,9 @@ NativeSymbol kTextNatives[] = {
     {"append", (void*)textAppend, "(i*~iifffi)", nullptr},
 #endif
 #ifdef WITH_RIVE_TEXT
+    {"set_marks", (void*)textSetMarks, "(iiii)", nullptr},
+#endif
+#ifdef WITH_RIVE_TEXT
     {"clear", (void*)textClear, "(i)", nullptr},
 #endif
 #ifdef WITH_RIVE_TEXT
@@ -3120,6 +3262,9 @@ NativeSymbol kTextNatives[] = {
 #endif
 #ifdef WITH_RIVE_TEXT
     {"draw", (void*)textDraw, "(iii)", nullptr},
+#endif
+#ifdef WITH_RIVE_TEXT
+    {"draw_lines", (void*)textDrawLines, "(iiiii)", nullptr},
 #endif
 #ifdef WITH_RIVE_TEXT
     {"bounds", (void*)textBounds, "(i*~)", nullptr},
@@ -3179,10 +3324,16 @@ NativeSymbol kRendererNatives[] = {
 NativeSymbol kNetNatives[] = {
     {"fetch", (void*)netFetch, "(*~i)i", nullptr},
     {"fetch_cancel", (void*)netFetchCancel, "(i)", nullptr},
+    {"body_read", (void*)netBodyRead, "(i)i", nullptr},
+    {"body_take", (void*)netBodyTake, "(i*~)i", nullptr},
+    {"body_blob", (void*)netBodyBlob, "(i)i", nullptr},
+    {"body_unwait", (void*)netBodyUnwait, "(i)", nullptr},
+    {"body_cancel", (void*)netBodyCancel, "(i)", nullptr},
 };
 
 NativeSymbol kFileNatives[] = {
     {"decode", (void*)fileDecode, "(*~*~)i", nullptr},
+    {"decode_blob", (void*)fileDecodeBlob, "(i*~)i", nullptr},
     {"release", (void*)fileRelease, "(i)", nullptr},
     {"artboard_count", (void*)fileArtboardCount, "(i)i", nullptr},
     {"artboard_name", (void*)fileArtboardName, "(ii*~)i", nullptr},
@@ -3193,6 +3344,7 @@ NativeSymbol kFileNatives[] = {
     {"host_bindable", (void*)fileHostBindable, "(i*~i)i", nullptr},
     {"bindable_equal", (void*)fileBindableEqual, "(ii)i", nullptr},
     {"bindable_identity", (void*)fileBindableIdentity, "(i)i", nullptr},
+    {"artboard", (void*)fileArtboard, "(i*~i)i", nullptr},
 };
 
 NativeSymbol kLanesNatives[] = {

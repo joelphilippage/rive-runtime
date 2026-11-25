@@ -85,11 +85,12 @@ public:
                 paint,
                 1,
                 context->platformFeatures(),
-                context->frameInterlockMode()),
+                context->frameInterlockMode(),
+                context->frameDescriptor().msaaSampleCount),
             context->frameDescriptor())
   {
     m_resourceCounts.pathCount = 1;
-    m_resourceCounts.contourCount = 1;
+    m_resourceCounts.outerCubicContourCount = 1;
     m_resourceCounts.maxTessellatedSegmentCount = std::size(TriangleStrips);
     m_resourceCounts.outerCubicTessVertexCount =
         context->frameInterlockMode() != gpu::InterlockMode::depthStencil
@@ -138,7 +139,12 @@ public:
     if (tessVertexCount > 0)
     {
       gpu::DrawContents drawContents = subpassDrawContents(signedSubpassIdx);
-      m_pathID = flush->pushPath(this, zIndex);
+      m_contourPathParams = gpu::ContourPathParams::Make(
+          *this,
+          zIndex,
+          flush->interlockMode(),
+          flush->platformFeatures());
+      m_pathID = flush->pushPath(this);
 
       uint32_t tessLocation = flush->allocateOuterCubicTessVertices(
           tessVertexCount);
@@ -162,17 +168,24 @@ public:
       RenderContext::TessellationWriter tessWriter(
           flush,
           m_pathID,
+          m_contourPathParams,
+          /*inkbleedComplement=*/0,
           m_contourDirections,
           forwardTessVertexCount,
           forwardTessLocation,
           mirroredTessVertexCount,
-          mirroredTessLocation);
+          mirroredTessLocation,
+          /*nonEmptyContourCount=*/1,
+          /*isOuterCubic=*/true,
+          usesDepthStencil());
 
       uint32_t contourID = tessWriter.pushContour(
           {0, 0},
           /*isStroke=*/false,
           /*closed=*/true,
-          0 /* gpu::OuterCubicPatchSegmentSpan - 1 */);
+          0 /* gpu::OuterCubicPatchSegmentSpan - 1 */,
+          /*contourTessVertexCount=*/gpu::OuterCubicPatchSegmentSpanPlusBowtie *
+              static_cast<uint32_t>(std::size(TriangleStrips)));
       for (const auto& strips : TriangleStrips)
       {
         tessWriter.pushRetrofitCubicTriStrip(
@@ -189,9 +202,8 @@ public:
 
       return &flush->pushOuterCubicsDraw(
           this,
-          m_coverageType == CoverageType::depthStencil
-              ? gpu::DrawType::stencilOuterCubics
-              : gpu::DrawType::outerCurvePatches,
+          usesDepthStencil() ? gpu::DrawType::stencilOuterCubics
+                             : gpu::DrawType::outerCurvePatches,
           drawContents,
           tessVertexCount,
           tessLocation,
@@ -202,7 +214,7 @@ public:
 };
 
 // Checks that RenderContext properly draws triangle strips when using the
-// RETROFIT_TRI_STRIP_CONTOUR_FLAG flag.
+// TESS_FLAG_RETROFIT_TRI_STRIP flag.
 class RetrofitCubicTriStripsGM : public GM
 {
 public:

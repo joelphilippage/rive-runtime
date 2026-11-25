@@ -272,6 +272,7 @@ def ns(module, short, ops, lanes=(), boots=False, as_class=True):
 FEATURES = [
     'parallelCalls',
     'identity',
+    'hostArtboard',
 ]
 HOST_FEATURES = (1 << len(FEATURES)) - 1
 
@@ -622,6 +623,38 @@ NAMESPACES = [
         op('drawable_properties', [handle('drawable'),
                                    mutbuf('char', 'out', 'outCount')],
            ret='u32', guard='WITH_RIVE_TOOLS'),
+        # The node a NodeRef input names in the calling script's artboard, 0
+        # when id is 0 or names nothing, or the node is no transform of
+        # type_key. Kept, like an owned node, but it reads empty once the
+        # object is gone, and takes writes only during the object's advance.
+        op('node_ref', [handle('object'), u32('id'), u32('type_key')],
+           ret='u32'),
+        # 1 while a node from node_ref still names its target: its object
+        # lives, and in the editor its target is still one the input takes.
+        op('node_live', [handle('node')], ret='u32'),
+        # The artboard a scripted object lives in, and the object itself, as
+        # node handles the module owns; 0 when the object has no artboard or
+        # is not a transform. They, and the nodes reached from them, go stale
+        # with the object.
+        op('host_artboard', [handle('object')], ret='u32'),
+        op('host_node', [handle('object')], ret='u32'),
+        # Retrying copy-out of the node's name, empty when it was not
+        # exported or the node is stale.
+        op('node_name', [handle('node'),
+                         mutbuf('char', 'out', 'outCount', written='size')],
+           ret='u32'),
+        # The transform of that name in the node's artboard as a new node
+        # handle, 0 when there is none.
+        op('node_find', [handle('node'), string('name', 'length')],
+           ret='u32'),
+        # width, height, minX, minY, maxX, maxY of the node's artboard.
+        op('node_artboard_metrics', [handle('node'),
+                                     mutbuf('float', 'out', 'outCount')]),
+        # minX, minY, maxX, maxY of the node's own box (localBounds), mapped
+        # through its world transform when world is 1; a zero box at the
+        # origin for a node with no size of its own, or a stale one.
+        op('node_bounds', [handle('node'), u32('world'),
+                           mutbuf('float', 'out', 'outCount')]),
     ]),
     # The Luau Audio surface: sources resolve from the object's file by
     # asset name, sounds come back from the play ops. Frame clocks cross as
@@ -939,7 +972,8 @@ NAMESPACES = [
         op('shader_target', ret='u32'),
         # Copies the named ShaderAsset's RSTB container, which modules read
         # only for its entry table; returns the full length for the retrying
-        # copy-out convention, 0 when absent.
+        # copy-out convention, 0 when absent, all ones for one with no bytes
+        # at a name the std scoped, asked with no room.
         op('shader_asset_bytes', [
             handle('object'),
             string('name', 'nameLength'),
@@ -1084,6 +1118,14 @@ NAMESPACES = [
         # bytes; the web and deferred factories return an image that decodes
         # later, blank when the bytes are bad.
         op('load', [buf('uint8_t', 'bytes', 'byteCount')], ret='u32'),
+        # An image from width * height premultiplied RGBA8 pixels, for
+        # Image.fromPixels; 0 when the size does not match or the renderer
+        # cannot make one.
+        op('from_pixels', [
+            u32('width'),
+            u32('height'),
+            buf('uint8_t', 'pixels', 'byteCount'),
+        ], ret='u32'),
     ]),
     # The Luau Font builtin: metrics, variable instances and glyph outlines.
     ns('rive_font_v1', 'font', [
@@ -1127,14 +1169,26 @@ NAMESPACES = [
                       handle('font'), handle('paint'), f32('size'),
                       f32('lineHeight'), f32('letterSpacing'),
                       u32('foreground')], guard='WITH_RIVE_TEXT'),
+        # The marks the next append's run carries, then forgotten: each
+        # paint 0 for none.
+        op('set_marks', [handle('text'), handle('highlight'),
+                         handle('underline'), handle('strikethrough')],
+           guard='WITH_RIVE_TEXT'),
         op('clear', [handle('text')], guard='WITH_RIVE_TEXT'),
         op('layout', [handle('text'), podref('text_layout_desc', 'desc')], guard='WITH_RIVE_TEXT'),
         op('draw', [handle('text'), handle('renderer'), handle('paint')], guard='WITH_RIVE_TEXT'),
+        # Lines first to last, zero based and inclusive, where they sit in the
+        # full layout; a range past either end clamps.
+        op('draw_lines', [handle('text'), handle('renderer'), u32('first'),
+                          u32('last'), handle('paint')], guard='WITH_RIVE_TEXT'),
         # minX, minY, maxX, maxY
         op('bounds', [handle('text'), mutbuf('float', 'out', 'outCount')], guard='WITH_RIVE_TEXT'),
         op('length', [handle('text')], ret='u32', guard='WITH_RIVE_TEXT'),
         # Flat four byte word records, size then fill; text.as names the
-        # words. Glyphs come line by line in visual order.
+        # words. Glyphs come line by line in visual order. Reading lines
+        # builds no run or glyph records; the font handles runs name are
+        # minted, and the ones no run uses given back, when runs or glyphs
+        # are read.
         op('lines', [handle('text'), mutbuf('uint32_t', 'out', 'outCount')],
            ret='u32', guard='WITH_RIVE_TEXT'),
         op('runs', [handle('text'), mutbuf('uint32_t', 'out', 'outCount')],
@@ -1250,6 +1304,22 @@ NAMESPACES = [
         op('fetch', [buf('uint8_t', 'request', 'requestCount'),
                      u32('token')], ret='u32'),
         op('fetch_cancel', [u32('token')]),
+        # A response body that streams, named by its fetch's token from the
+        # response on. body_read answers the bytes waiting for body_take, 0
+        # when none have arrived or the read failed (host_fetch_body says
+        # which, later), or NetWire::kBodyEnd.
+        op('body_read', [u32('token')], ret='u32'),
+        op('body_take', [u32('token'),
+                         mutbuf('uint8_t', 'out', 'outByteCount',
+                                written='size')], ret='u32'),
+        # The whole body gathered into a shared blob, so it never enters
+        # module memory: its id, or 0 when host_fetch_body brings it later.
+        op('body_blob', [u32('token')], ret='u32'),
+        # The read or the whole body the module waited for was cancelled:
+        # nothing is owed through host_fetch_body, and the body keeps what
+        # has arrived for whoever asks next.
+        op('body_unwait', [u32('token')]),
+        op('body_cancel', [u32('token')]),
     ]),
     # context:decodeFile and what it returns: decoded files and their
     # bindable artboards are host objects behind handles. The bindable ops
@@ -1260,6 +1330,11 @@ NAMESPACES = [
         # FileDecodeWire status saying why.
         op('decode', [buf('uint8_t', 'bytes', 'byteCount'),
                       mutbuf('uint32_t', 'statusOut', 'statusCount')],
+           ret='u32'),
+        # decode from a shared blob of the caller's file, so the bytes never
+        # enter module memory.
+        op('decode_blob', [u32('blob'),
+                           mutbuf('uint32_t', 'statusOut', 'statusCount')],
            ret='u32'),
         op('release', [handle('file')]),
         # The artboard count, then each name by index with the retrying
@@ -1290,6 +1365,12 @@ NAMESPACES = [
         # The bindable artboard's stable id, to hash it by; 0 for a stale
         # handle.
         op('bindable_identity', [handle('bindable')], ret='u32'),
+        # A new instance of the named artboard, or of the file's default one
+        # when useDefault is set, as a rive_artboard_v1 handle the module
+        # owns: a root bound to its own view model instance and its file's
+        # global view model instances; 0 when absent.
+        op('artboard', [handle('file'), string('name', 'nameLength'),
+                        u32('useDefault')], ret='u32'),
     ]),
     # Jobs, workers and audio processors, each an instance of its lane module;
     # kinds and states are lane_layout.py's.
@@ -1353,10 +1434,10 @@ NAMESPACES = [
         # the caller once every part has stopped. Answers how many threads
         # ran parts.
         op('run', [u32('control')], ret='u32', guard='RIVE_WASM_PARALLEL'),
-        # Part 0 calls it now and then while it waits at a sync on a caller
-        # that cannot park, so the host can stop a call with a part that
-        # never started. The page's runner answers it; elsewhere the caller
-        # parks and it does nothing.
+        # Part 0 calls it where its caller cannot park, now and then while
+        # it waits at a sync and each time it asks stopping(), so the host
+        # can stop a call with a part that never started. Only the page's
+        # runner acts on it.
         op('waiting', [u32('control')], web_js='undefined'),
     ], boots=True, as_class=False),
     # Memory every lane shares, by process wide id. Creates answer an id or a
@@ -1471,6 +1552,7 @@ LEAF_OPS = {
     },
     'rive_artboard_v1': {
         'width', 'height', 'bounds', 'node_transform', 'node_world_transform',
+        'node_live', 'node_bounds',
     },
     'rive_gpu_v1': {
         'pass_set_pipeline', 'pass_set_vertex_buffer', 'pass_set_index_buffer',

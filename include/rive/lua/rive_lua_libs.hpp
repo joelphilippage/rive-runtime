@@ -239,6 +239,7 @@ enum class LuaAtoms : int16_t
   paint,
   asPaint,
   asPath,
+  worldBounds,
 
   // PathMeasure/ContourMeasure
   positionAndTangent,
@@ -428,6 +429,8 @@ enum class LuaAtoms : int16_t
   hitTest,
   caret,
   selectionRects,
+  drawLines,
+  justify,
   glyph,
   glyphs,
   path,
@@ -498,6 +501,10 @@ enum class LuaAtoms : int16_t
   headers,
   arrayBuffer,
   header,
+  body,
+  getReader,
+  locked,
+  read,
 
   // Decoded Rive files
   decodeFile,
@@ -513,6 +520,9 @@ enum class LuaAtoms : int16_t
   // Keyboard and text input forwarded to a script's artboard
   keyboardEvent,
   textEvent,
+
+  // The artboard a scripted object lives in
+  artboard,
 };
 
 struct ScriptedMat2D
@@ -761,21 +771,16 @@ public:
 
 private:
   rcp<AudioSource> m_source;
-  int initializeSound(lua_State*, rcp<AudioSound>, Artboard*);
+  int initializeSound(lua_State*, rcp<AudioSound>);
 };
 
 class ScriptedAudioSound
 {
 public:
-  ScriptedAudioSound(Artboard* artboard) : m_artboard(artboard) {}
   rcp<AudioSound> sound;
   static constexpr uint8_t luaTag = LUA_T_COUNT + 39;
   static constexpr const char* luaName = "AudioSound";
   static constexpr bool hasMetatable = true;
-  Artboard* artboard() { return m_artboard; }
-
-private:
-  Artboard* m_artboard = nullptr;
 };
 #endif
 
@@ -1121,8 +1126,24 @@ int luaopen_rive_promise(lua_State* L);
 #ifdef WITH_RIVE_SCRIPTNET
 // ── fetch() Response ───────────────────────────────────────────────────────
 
-/// What a script's fetch() promise resolves with. Owns the whole response;
-/// text() and arrayBuffer() copy the body out on demand.
+/// A response's body as its script reads it; lua_scriptnet.cpp has it.
+class ScriptedFetchBody;
+
+/// One script object's hold on a body. Once the response, its stream and its
+/// reader have all been collected, a body still arriving is cancelled.
+class ScriptedFetchBodyHold
+{
+public:
+  explicit ScriptedFetchBodyHold(ScriptedFetchBody* body);
+  ~ScriptedFetchBodyHold();
+  ScriptedFetchBodyHold(const ScriptedFetchBodyHold&) = delete;
+  ScriptedFetchBodyHold& operator=(const ScriptedFetchBodyHold&) = delete;
+
+  ScriptedFetchBody* body;
+};
+
+/// What a script's fetch() promise resolves with: the status and headers,
+/// with the body read whole by text() and arrayBuffer() or through `body`.
 class ScriptedHttpResponse
 {
 public:
@@ -1130,11 +1151,39 @@ public:
   static constexpr const char* luaName = "Response";
   static constexpr bool hasMetatable = true;
 
-  ScriptedHttpResponse(scriptnet::HttpResponse&& value)
+  ScriptedHttpResponse(scriptnet::HttpResponse&& value, ScriptedFetchBody* body)
       : response(std::move(value))
+      , body(body)
   {}
 
   scriptnet::HttpResponse response;
+  ScriptedFetchBodyHold body;
+};
+
+/// A response's `body`: the stream its reader comes from.
+class ScriptedReadableStream
+{
+public:
+  static constexpr uint8_t luaTag = LUA_T_COUNT + 81;
+  static constexpr const char* luaName = "ReadableStream";
+  static constexpr bool hasMetatable = true;
+
+  explicit ScriptedReadableStream(ScriptedFetchBody* body) : body(body) {}
+
+  ScriptedFetchBodyHold body;
+};
+
+/// Reads a response's body a run at a time, as it arrives.
+class ScriptedStreamReader
+{
+public:
+  static constexpr uint8_t luaTag = LUA_T_COUNT + 82;
+  static constexpr const char* luaName = "ReadableStreamReader";
+  static constexpr bool hasMetatable = true;
+
+  explicit ScriptedStreamReader(ScriptedFetchBody* body) : body(body) {}
+
+  ScriptedFetchBodyHold body;
 };
 #endif
 
@@ -1347,6 +1396,9 @@ private:
   Mat2D m_worldTransform;
 };
 
+struct DecodedRoot;
+class ScriptedViewModel;
+
 class ScriptReffedArtboard : public RefCnt<ScriptReffedArtboard>
 {
 public:
@@ -1361,6 +1413,9 @@ public:
       rcp<File> filePin = nullptr
 #endif
   );
+  /// A RiveFile:artboard root, which decodedRoot has already bound to its
+  /// own file's data; it pins that file.
+  ScriptReffedArtboard(rcp<File> decodedFile, DecodedRoot&& root);
 
   ~ScriptReffedArtboard();
   rive::File* file();
@@ -1370,6 +1425,8 @@ public:
 #ifdef WITH_RIVE_TOOLS
   rcp<File> filePin() { return m_filePin; }
 #endif
+  /// The file a RiveFile:artboard root pins; null for any other artboard.
+  const rcp<File>& decodedFile() const { return m_decodedFile; }
 
 private:
   File* m_file;
@@ -1378,6 +1435,8 @@ private:
   // own file: that would cycle File -> VM -> userdata -> File and leak.
   rcp<File> m_filePin;
 #endif
+  // Before the artboard, so it outlives it.
+  rcp<File> m_decodedFile;
   std::unique_ptr<ArtboardInstance> m_artboard;
   std::unique_ptr<StateMachineInstance> m_stateMachine;
   rcp<ViewModelInstance> m_viewModelInstance;
@@ -1400,6 +1459,23 @@ public:
       rcp<File> filePin = nullptr
 #endif
   );
+  // RiveFile:artboard roots, with no parent data context. Each is made inside
+  // the userdata, after the allocation that can longjmp past C++ destructors,
+  // so a failed one strands nothing; it is empty (artboard() is null) when
+  // the file has no such artboard.
+  /// The artboard named by name's length bytes, or the file's default one
+  /// when name is null.
+  ScriptedArtboard(
+      lua_State* L,
+      const rcp<File>& decodedFile,
+      const char* name,
+      size_t length);
+  /// Another root of like's artboard, bound to viewModel's instance when it
+  /// is one of the file's.
+  ScriptedArtboard(
+      lua_State* L,
+      ScriptReffedArtboard& like,
+      ScriptedViewModel* viewModel);
   ~ScriptedArtboard();
 
   static constexpr uint8_t luaTag = LUA_T_COUNT + 10;
@@ -1422,7 +1498,8 @@ public:
   }
 
   int pushData(lua_State* L);
-  int instance(lua_State* L, rcp<ViewModelInstance> viewModelInstance);
+  /// viewModel, if any, is the userdata the script passed.
+  int instance(lua_State* L, ScriptedViewModel* viewModel);
   int animation(lua_State* L, const char* animationName);
 
   bool advance(float seconds);
@@ -1439,9 +1516,13 @@ private:
 class ScriptedAnimation
 {
 public:
+  /// The named animation of owner's artboard, which the caller checked it
+  /// has. Made inside the userdata, after the allocation that can longjmp
+  /// past C++ destructors.
   ScriptedAnimation(
       lua_State* L,
-      std::unique_ptr<LinearAnimationInstance> animation);
+      const rcp<ScriptReffedArtboard>& owner,
+      const char* name);
 
   static constexpr uint8_t luaTag = LUA_T_COUNT + 32;
   static constexpr const char* luaName = "Animation";
@@ -1452,6 +1533,9 @@ public:
 
 private:
   lua_State* m_state;
+  // The animation plays its artboard, and a decoded root's file holds its
+  // definition, so it keeps both: before the animation, so it outlives it.
+  rcp<ScriptReffedArtboard> m_owner;
   std::unique_ptr<LinearAnimationInstance> m_animation;
 };
 
@@ -1940,6 +2024,10 @@ public:
   {
     m_currentScriptedObject = value;
   }
+  // True in a value listener or promise handler, false again in a hook it
+  // runs.
+  bool inCallback() const { return m_inCallback; }
+  void inCallback(bool value) { m_inCallback = value; }
 
   virtual void printError(lua_State* state) = 0;
   virtual void printBeginLine(lua_State* state) = 0;
@@ -2114,6 +2202,11 @@ public:
   // use.
   uint64_t acquireOwnerId();
 
+  // The Rive Cloud endpoint this context's scripts reach: its file's, or 0
+  // for the host's.
+  void cloudEndpoint(uint64_t value) { m_cloudEndpoint = value; }
+  uint64_t cloudEndpoint() const { return m_cloudEndpoint; }
+
   // Cancel all pending async tasks for this context. Must be called
   // BEFORE lua_close() to prevent callbacks on a dead Lua state.
   void shutdownAsync();
@@ -2205,8 +2298,6 @@ public:
   // device / RenderContext. Default false: normal runtimes allocate.
   void setGpuCanvasDeferOnly(bool value) { m_gpuCanvasDeferOnly = value; }
   bool gpuCanvasDeferOnly() const { return m_gpuCanvasDeferOnly; }
-  // Shaders this VM already told its author about.
-  std::unordered_set<std::string>& noticedShaders() { return m_noticedShaders; }
 
   // WebGL/WASM only: GL context handle saved at riveGPUBeginFrame so
   // riveGPUEndFrame can restore the caller's context afterwards.
@@ -2232,9 +2323,9 @@ private:
   Factory* m_renderContext = nullptr;
   ScriptBackend* m_scriptBackend = nullptr;
   uint64_t m_ownerId = 0;
+  uint64_t m_cloudEndpoint = 0;
   bool m_oreFrameOpen = false;
   bool m_gpuCanvasDeferOnly = false;
-  std::unordered_set<std::string> m_noticedShaders;
   std::vector<OpenCanvasFrame> m_openCanvasFrames;
   uint64_t m_nextOpenCanvasFrameToken = 1;
   intptr_t m_prevGLContext = 0;
@@ -2244,6 +2335,7 @@ private:
 
   Factory* m_factory;
   ScriptedObject* m_currentScriptedObject = nullptr;
+  bool m_inCallback = false;
   std::vector<ModuleDetails*> m_modulesToRegister;
   std::unordered_map<std::string, ModuleDetails*> m_moduleLookup;
   std::unordered_set<ModuleDetails*> m_pendingModules;
@@ -2319,10 +2411,12 @@ public:
       : m_context(context)
       , m_previous(
             context == nullptr ? nullptr : context->currentScriptedObject())
+      , m_wasInCallback(context != nullptr && context->inCallback())
   {
     if (m_context != nullptr)
     {
       m_context->currentScriptedObject(scriptedObject);
+      m_context->inCallback(false);
     }
   }
 
@@ -2331,12 +2425,45 @@ public:
     if (m_context != nullptr)
     {
       m_context->currentScriptedObject(m_previous);
+      m_context->inCallback(m_wasInCallback);
     }
   }
 
 private:
   ScriptingContext* m_context;
   ScriptedObject* m_previous;
+  bool m_wasInCallback;
+};
+
+// Runs a stored function, whose script Luau doesn't say, with no caller. Wrap
+// only a protected call: a Luau error longjmps past destructors.
+class ScopedCallbackContext
+{
+public:
+  explicit ScopedCallbackContext(lua_State* L)
+      : m_context(static_cast<ScriptingContext*>(lua_getthreaddata(L)))
+      , m_wasInCallback(m_context != nullptr && m_context->inCallback())
+  {
+    if (m_context != nullptr)
+    {
+      m_context->inCallback(true);
+    }
+  }
+
+  ~ScopedCallbackContext()
+  {
+    if (m_context != nullptr)
+    {
+      m_context->inCallback(m_wasInCallback);
+    }
+  }
+
+  ScopedCallbackContext(const ScopedCallbackContext&) = delete;
+  ScopedCallbackContext& operator=(const ScopedCallbackContext&) = delete;
+
+private:
+  ScriptingContext* m_context;
+  bool m_wasInCallback;
 };
 
 class ScriptedDataValue
@@ -2439,6 +2566,10 @@ inline ScriptedDataValue* lua_todatavalue(lua_State* L, int idx)
   }
 }
 
+/// The HitResult an event's hit(isTranslucent?) at stack index `index` asks
+/// for: opaque when bare or false, translucent when true.
+HitResult rive_lua_hit_result_arg(lua_State* L, int index);
+
 class ScriptedPointerEvent
 {
 public:
@@ -2492,19 +2623,59 @@ public:
   HitResult m_hitResult = HitResult::none;
 };
 
+/// Whether a scripted object is still alive. The script cannot own the
+/// artboard that object lives in, so the nodes and views it is lent of that
+/// artboard hold one of these instead, and the object's context ends it as the
+/// object goes away.
+class ScriptedObjectLease : public RefCnt<ScriptedObjectLease>
+{
+public:
+  explicit ScriptedObjectLease(ScriptedObject* owner) : m_owner(owner) {}
+  bool alive() const { return m_owner != nullptr; }
+  void end() { m_owner = nullptr; }
+  /// The scripted object, null once the lease has ended.
+  ScriptedObject* owner() const { return m_owner; }
+  /// Notes a read for the update or advance running, while the owner is
+  /// alive (see ScriptedObject::trackRead).
+  void trackRead(Component* component, ComponentDirt dirt);
+
+private:
+  ScriptedObject* m_owner;
+};
+
 class ScriptedNode
 {
 public:
+  /// A lease makes the node one of the artboard its scripted object lives
+  /// in, a NodeRef's target or a node reached from it: once the lease ends a
+  /// node the script kept reads as an empty node instead of its freed
+  /// component, and drops writes.
   ScriptedNode(
       rcp<ScriptReffedArtboard> artboard,
-      TransformComponent* component);
+      TransformComponent* component,
+      rcp<ScriptedObjectLease> lease = nullptr);
+  ~ScriptedNode();
 
   static constexpr uint8_t luaTag = LUA_T_COUNT + 25;
   static constexpr const char* luaName = "NodeData";
   static constexpr bool hasMetatable = true;
 
-  TransformComponent* component() { return m_component; }
+  TransformComponent* component();
   rcp<ScriptReffedArtboard> artboard() { return m_artboard; }
+  rcp<ScriptedObjectLease> lease() { return m_lease; }
+  /// Whether a write to this node lands: not once its lease has ended.
+  bool takesWrite() const { return m_lease == nullptr || m_lease->alive(); }
+  /// Notes a read of the node for the update or advance running. A node of
+  /// an owned artboard has no lease and is not tracked.
+  void trackRead(ComponentDirt dirt) { trackRead(m_component, dirt); }
+  /// Notes a read of `component`, one a read of the node depends on.
+  void trackRead(Component* component, ComponentDirt dirt)
+  {
+    if (m_lease != nullptr)
+    {
+      m_lease->trackRead(component, dirt);
+    }
+  }
 
   const ShapePaint* shapePaint();
   void shapePaint(const ShapePaint* shapePaint) { m_shapePaint = shapePaint; }
@@ -2513,6 +2684,64 @@ private:
   rcp<ScriptReffedArtboard> m_artboard;
   TransformComponent* m_component = nullptr;
   const ShapePaint* m_shapePaint = nullptr;
+  rcp<ScriptedObjectLease> m_lease;
+};
+
+/// A NodeRef input's value: the id of a node in the scripted object's
+/// artboard (index + 1, 0 for none), read through the object on each get.
+class ScriptedNodeRef
+{
+public:
+  ScriptedNodeRef(lua_State* L, rcp<ScriptedObjectLease> lease, uint32_t id)
+      : m_state(L)
+      , m_lease(std::move(lease))
+      , m_id(id)
+  {}
+  ~ScriptedNodeRef();
+
+  static constexpr uint8_t luaTag = LUA_T_COUNT + 79;
+  static constexpr const char* luaName = "NodeRef";
+  static constexpr bool hasMetatable = true;
+
+  /// The node, or null when there is none, the lease has ended, or it is no
+  /// transform.
+  TransformComponent* target() const;
+  rcp<ScriptedObjectLease> lease() { return m_lease; }
+  /// Pushes get()'s result: the same node each time, made on the first
+  /// call, or nil when there is no target.
+  void pushTarget(lua_State* L);
+
+private:
+  lua_State* m_state;
+  rcp<ScriptedObjectLease> m_lease;
+  uint32_t m_id = 0;
+  // The node get() returns, a registry ref; 0 until the first get.
+  int m_nodeRef = 0;
+};
+
+/// The artboard a scripted object lives in, from context:artboard(). The
+/// script does not own it, so it is lent only what walking it needs, and
+/// reads as empty once the object's lease ends.
+class ScriptedArtboardView
+{
+public:
+  ScriptedArtboardView(rcp<ScriptedObjectLease> lease, Artboard* artboard)
+      : m_lease(std::move(lease))
+      , m_artboard(artboard)
+  {}
+
+  static constexpr uint8_t luaTag = LUA_T_COUNT + 80;
+  static constexpr const char* luaName = "ArtboardView";
+  static constexpr bool hasMetatable = true;
+
+  /// Null once the lease has ended.
+  Artboard* artboard() { return m_lease->alive() ? m_artboard : nullptr; }
+  rcp<ScriptedObjectLease> lease() { return m_lease; }
+  void trackRead(ComponentDirt dirt);
+
+private:
+  rcp<ScriptedObjectLease> m_lease;
+  Artboard* m_artboard = nullptr;
 };
 
 // The drawable handed to an artboard:draw visitor, borrowed for that call.
@@ -2630,8 +2859,9 @@ private:
 class BindableArtboard;
 class ViewModelInstanceArtboard;
 
-/// A Rive file a script decoded from bytes. Its artboards reach the host only
-/// as BindableArtboards assigned to view model artboard properties.
+/// A Rive file a script decoded from bytes. Its artboards reach the host as
+/// BindableArtboards assigned to view model artboard properties, or the
+/// script owns them as Artboards (file:artboard).
 class ScriptedRiveFile
 {
 public:
@@ -2692,11 +2922,17 @@ public:
   ScriptedContext(ScriptedObject*);
   ScriptedObject* scriptedObject() { return m_scriptedObject; }
   void clearScriptedObject();
+  /// Made on first use; ended when the object goes away.
+  rcp<ScriptedObjectLease> lease();
   int pushViewModel(lua_State*);
   int pushRootViewModel(lua_State*);
   int pushGlobalViewModel(lua_State*);
   int pushGlobalViewModelNames(lua_State*);
   int pushDataContext(lua_State*);
+  /// The artboard the scripted object lives in, or nil without one.
+  int pushArtboard(lua_State*);
+  /// The scripted object as a node, or nil when it is not a transform.
+  int pushNode(lua_State*);
   static constexpr uint8_t luaTag = LUA_T_COUNT + 28;
   static constexpr const char* luaName = "Context";
   static constexpr bool hasMetatable = true;
@@ -2704,6 +2940,7 @@ public:
 
 private:
   ScriptedObject* m_scriptedObject = nullptr;
+  rcp<ScriptedObjectLease> m_lease;
   bool m_missingRequestedData = false;
 
   // A script only ever sees one Context per scripted-object lifetime, so
@@ -2715,6 +2952,10 @@ private:
   std::unordered_map<std::string, ScriptedWrapperCache<ViewModelInstance>>
       m_globalViewModels;
   ScriptedWrapperCache<DataContext> m_dataContext;
+
+  // context:artboard() and context:node(), kept for the lease they hold.
+  ScriptedWrapperCache<ScriptedObjectLease> m_artboardView;
+  ScriptedWrapperCache<ScriptedObjectLease> m_node;
 };
 
 /// Wraps [`ListenerInvocation`] for `performAction` in scripted listener
@@ -2732,6 +2973,14 @@ public:
   static constexpr uint8_t luaTag = LUA_T_COUNT + 54;
   static constexpr const char* luaName = "Invocation";
   static constexpr bool hasMetatable = true;
+
+  // Set while performAction runs. asPointerEvent, asKeyboardEvent and
+  // asTextInput then hand back one event (anchored by m_eventRef; an
+  // invocation is only ever one kind) so a hit() on it reaches the listener
+  // that dispatched this invocation; rive_lua_end_scripted_invocation
+  // reads it and clears both.
+  bool m_isDispatching = false;
+  int m_eventRef = 0;
 
 private:
   ListenerInvocation m_invocation;
@@ -2759,6 +3008,8 @@ public:
   KeyModifiers m_modifiers;
   bool m_isPressed;
   bool m_isRepeat;
+  // hit() stops the key: opaque claims it, hit(true) only observes.
+  HitResult m_hitResult = HitResult::none;
 };
 
 class ScriptedTextInputInvocation
@@ -2773,6 +3024,9 @@ public:
   static constexpr bool hasMetatable = true;
 
   const std::string& text() const { return m_text; }
+
+  // hit() stops the text: opaque claims it, hit(true) only observes.
+  HitResult m_hitResult = HitResult::none;
 
 private:
   std::string m_text;
@@ -2866,12 +3120,19 @@ public:
 };
 
 void rive_lua_register_listener_invocation_types(lua_State* L);
-void rive_lua_push_pointer_arg_for_perform(
+ScriptedPointerEvent* rive_lua_push_pointer_arg_for_perform(
     lua_State* L,
     const ListenerInvocation& inv);
-void rive_lua_push_scripted_invocation(
+/// Pushes the performAction argument, dispatching until
+/// rive_lua_end_scripted_invocation, which returns the hit() the script gave
+/// the event it got from asPointerEvent, asKeyboardEvent or asTextInput.
+/// Takes `inv` by value so a caller done with its own can move it in.
+ScriptedInvocation* rive_lua_push_scripted_invocation(
     lua_State* L,
-    const ListenerInvocation& inv);
+    ListenerInvocation inv);
+HitResult rive_lua_end_scripted_invocation(
+    lua_State* L,
+    ScriptedInvocation* invocation);
 
 static void interruptCPP(lua_State* L, int gc);
 

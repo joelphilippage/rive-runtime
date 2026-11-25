@@ -40,7 +40,6 @@ VERTEX_TEXTURE_BLOCK_END
 
 VERTEX_STORAGE_BUFFER_BLOCK_BEGIN
 STORAGE_BUFFER_U32x4(PATH_BUFFER_IDX, PathBuffer, @pathBuffer);
-STORAGE_BUFFER_F32x4(PAINT_AUX_BUFFER_IDX, PaintAuxBuffer, @paintAuxBuffer);
 STORAGE_BUFFER_U32x4(CONTOUR_BUFFER_IDX, ContourBuffer, @contourBuffer);
 // clang-format off
 // The Qualcomm compiler can't handle line breaks in #ifs.
@@ -348,32 +347,39 @@ INLINE bool unpack_tessellated_path_vertex(
   // anyway because in the event of a bug, a buffer load at index "0u - 1" can
   // be very serious and hard to catch.
   uint contourID = max(contourIDWithFlags & CONTOUR_ID_MASK, 1u);
-  uint4 contourData = STORAGE_BUFFER_LOAD4(@contourBuffer, contourID - 1u);
+  uint4 contourData = STORAGE_BUFFER_LOAD4(
+      @contourBuffer,
+      (contourID - 1u) * 2u);
   float2 midpoint = uintBitsToFloat(contourData.xy);
-  outPathID = contourData.z & 0xffffu;
+  outPathID = contourData.z & CONTOUR_PATH_ID_MASK;
   uint vertexIndex0 = contourData.w;
 
   // Fetch and unpack the path.
-  float2x2 M = make_float2x2(
-      uintBitsToFloat(STORAGE_BUFFER_LOAD4(@pathBuffer, outPathID * 4u)));
-  uint4 pathData = STORAGE_BUFFER_LOAD4(@pathBuffer, outPathID * 4u + 1u);
+  float2x2 M = make_float2x2(uintBitsToFloat(
+      STORAGE_BUFFER_LOAD4(@pathBuffer, outPathID * PATH_DATA_ELEMENT_COUNT)));
+  uint4 pathData = STORAGE_BUFFER_LOAD4(
+      @pathBuffer,
+      outPathID * PATH_DATA_ELEMENT_COUNT + 1u);
   float2 translate = uintBitsToFloat(pathData.xy);
-  float strokeRadius = .0;
+  // Strokes have no midpoint; they keep their radius in .y instead.
+  float strokeRadius = (contourData.z & CONTOUR_FLAG_STROKE) != 0u ? midpoint.y
+                                                                   : .0;
+  float additionalOutset = .0;
   float featherRadius = .0;
-  float additionalOutset = 0.0;
-  if ((pathData.z & PAINT_FLAG_LOAD_RADIUS_AND_OUTSET_PATH_DATA) != 0u)
+  if ((contourData.z & CONTOUR_FLAG_HAS_OUTSET_OR_FEATHER) != 0u)
   {
-    uint4 pathData2 = STORAGE_BUFFER_LOAD4(@pathBuffer, outPathID * 4u + 2u);
-    strokeRadius = uintBitsToFloat(pathData2.x);
-    featherRadius = uintBitsToFloat(pathData2.y);
-    additionalOutset = uintBitsToFloat(pathData2.z);
+    uint4 contourPathParams = STORAGE_BUFFER_LOAD4(
+        @contourBuffer,
+        (contourID - 1u) * 2u + 1u);
+    additionalOutset = uintBitsToFloat(contourPathParams.z);
+    featherRadius = uintBitsToFloat(contourPathParams.w);
   }
 
   // Fix the tessellation vertex if we fetched the wrong one in order to
   // guarantee we got the correct contour ID and flags, or if we belong to a
   // mirrored contour and this vertex has an alternate position when mirrored.
-  uint mirroredContourFlag = contourIDWithFlags & MIRRORED_CONTOUR_CONTOUR_FLAG;
-  if (mirroredContourFlag != 0u)
+  uint mirroredTessFlag = contourIDWithFlags & TESS_FLAG_MIRRORED;
+  if (mirroredTessFlag != 0u)
   {
     localVertexID = int(mirroredVertexData.x);
     outset = mirroredVertexData.y;
@@ -389,15 +395,13 @@ INLINE bool unpack_tessellated_path_vertex(
     uint4 replacementTessVertexData = TEXEL_FETCH(
         @tessVertexTexture,
         tess_texel_coord(replacementTessVertexIdx));
-    if ((replacementTessVertexData.w &
-         (MIRRORED_CONTOUR_CONTOUR_FLAG | 0xffffu)) !=
-        (contourIDWithFlags & (MIRRORED_CONTOUR_CONTOUR_FLAG | 0xffffu)))
+    if ((replacementTessVertexData.w & (TESS_FLAG_MIRRORED | 0xffffu)) !=
+        (contourIDWithFlags & (TESS_FLAG_MIRRORED | 0xffffu)))
     {
       // We crossed over into a new contour. Either wrap to the first
       // vertex in the contour or leave it clamped at the final vertex of
       // the contour.
-      bool isClosed = strokeRadius == .0 || // filled
-                      midpoint.x != .0;     // explicity closed stroke
+      bool isClosed = (contourData.z & CONTOUR_FLAG_CLOSED) != 0u;
       if (isClosed)
       {
         tessVertexIdx = int(vertexIndex0);
@@ -411,11 +415,11 @@ INLINE bool unpack_tessellated_path_vertex(
       tessVertexIdx = replacementTessVertexIdx;
       tessVertexData = replacementTessVertexData;
     }
-    // MIRRORED_CONTOUR_CONTOUR_FLAG is not preserved at vertexIndex0.
+    // TESS_FLAG_MIRRORED is not preserved at vertexIndex0.
     // Preserve it here. By not preserving this flag, the normal and
     // mirrored contour can both share the same contour record.
-    contourIDWithFlags = (tessVertexData.w & ~MIRRORED_CONTOUR_CONTOUR_FLAG) |
-                         mirroredContourFlag;
+    contourIDWithFlags = (tessVertexData.w & ~TESS_FLAG_MIRRORED) |
+                         mirroredTessFlag;
   }
 
   bool discardVertex = false;
@@ -425,7 +429,7 @@ INLINE bool unpack_tessellated_path_vertex(
   #ifdef @ENABLE_FEATHER
   float featherJoinEdge0Theta;
   float featherJoinCornerTheta;
-  if ((contourIDWithFlags & JOIN_TYPE_MASK) == FEATHER_JOIN_CONTOUR_FLAG &&
+  if ((contourIDWithFlags & TESS_MASK_JOIN_TYPE) == TESS_FLAG_FEATHER_JOIN &&
       vertexType == STROKE_VERTEX)
   {
     // Feather joins work out their stepping here in the vertex shader.
@@ -440,7 +444,7 @@ INLINE bool unpack_tessellated_path_vertex(
     int2 edgeVertexOffsets = int2(
         -joinVertexID - 1.,
         joinSegmentCount - joinVertexID + 1.);
-    if ((contourIDWithFlags & MIRRORED_CONTOUR_CONTOUR_FLAG) != 0u)
+    if ((contourIDWithFlags & TESS_FLAG_MIRRORED) != 0u)
       edgeVertexOffsets = -edgeVertexOffsets;
     uint4 tessDataBeforeJoin = TEXEL_FETCH(
         @tessVertexTexture,
@@ -448,8 +452,8 @@ INLINE bool unpack_tessellated_path_vertex(
     uint4 tessDataAfterJoin = TEXEL_FETCH(
         @tessVertexTexture,
         tess_texel_coord(tessVertexIdx + edgeVertexOffsets.y));
-    if ((tessDataAfterJoin.w & (MIRRORED_CONTOUR_CONTOUR_FLAG | 0xffffu)) !=
-        (tessDataBeforeJoin.w & (MIRRORED_CONTOUR_CONTOUR_FLAG | 0xffffu)))
+    if ((tessDataAfterJoin.w & (TESS_FLAG_MIRRORED | 0xffffu)) !=
+        (tessDataBeforeJoin.w & (TESS_FLAG_MIRRORED | 0xffffu)))
     {
       // We reached over into a new contour. The edge immediately after
       // this feather join is actually the first vertex in the countour.
@@ -542,9 +546,9 @@ INLINE bool unpack_tessellated_path_vertex(
 
     // Joins only emanate from the outer side of the stroke (except full
     // round joins, which emit both sides like curves).
-    if ((contourIDWithFlags & LEFT_JOIN_CONTOUR_FLAG) != 0u)
+    if ((contourIDWithFlags & TESS_FLAG_LEFT_JOIN) != 0u)
       outset = min(outset, .0);
-    if ((contourIDWithFlags & RIGHT_JOIN_CONTOUR_FLAG) != 0u)
+    if ((contourIDWithFlags & TESS_FLAG_RIGHT_JOIN) != 0u)
       outset = max(outset, .0);
 
     float aaRadius = featherRadius != .0
@@ -574,11 +578,11 @@ INLINE bool unpack_tessellated_path_vertex(
     outCoverages.zw = make_float2(.0);
   #endif
 
-    uint joinType = contourIDWithFlags & JOIN_TYPE_MASK;
-    if (joinType > ROUND_JOIN_CONTOUR_FLAG)
+    uint joinType = contourIDWithFlags & TESS_MASK_JOIN_TYPE;
+    if (joinType > TESS_FLAG_ROUND_JOIN)
     {
-      bool isTan0 = (contourIDWithFlags & JOIN_TANGENT_0_CONTOUR_FLAG) != 0u;
-      bool isLeftJoin = (contourIDWithFlags & LEFT_JOIN_CONTOUR_FLAG) != 0u;
+      bool isTan0 = (contourIDWithFlags & TESS_FLAG_JOIN_TANGENT_0) != 0u;
+      bool isLeftJoin = (contourIDWithFlags & TESS_FLAG_LEFT_JOIN) != 0u;
       // This vertex belongs to a miter or bevel join. Begin by finding
       // the bisector, which is the same as norm rotated by joinAngle/2.
       // The tessellator already packed cos(joinAngle/2) (the miterRatio),
@@ -604,15 +608,15 @@ INLINE bool unpack_tessellated_path_vertex(
       // when drawn this way, but they seem to look fine and there is not
       // an obvious solution to antialias them without an ink bleed.
       float clipRadius;
-      if ((joinType == MITER_CLIP_JOIN_CONTOUR_FLAG) ||
-          (joinType == MITER_REVERT_JOIN_CONTOUR_FLAG && miterRatio >= .25))
+      if ((joinType == TESS_FLAG_MITER_CLIP_JOIN) ||
+          (joinType == TESS_FLAG_MITER_REVERT_JOIN && miterRatio >= .25))
       {
         // Miter! (Or square cap.)
         // We currently use hard coded miter limits:
         //   * 1 for square caps being emulated as miter-clip joins.
         //   * 4, which is the SVG default, for all other miter joins.
         float miterInverseLimit = (contourIDWithFlags &
-                                   EMULATED_STROKE_CAP_CONTOUR_FLAG) != 0u
+                                   TESS_FLAG_EMULATED_STROKE_CAP) != 0u
                                       ? 1.
                                       : .25;
         clipRadius = strokeRadius * (1. / max(miterRatio, miterInverseLimit));
@@ -624,7 +628,7 @@ INLINE bool unpack_tessellated_path_vertex(
                      /* 1/2px bleed! */ bisectPixelWidth * .5;
       }
       float clipAARadius = clipRadius + bisectPixelWidth * AA_RADIUS;
-      if ((contourIDWithFlags & JOIN_TANGENT_INNER_CONTOUR_FLAG) != 0u)
+      if ((contourIDWithFlags & TESS_FLAG_JOIN_TANGENT_INNER) != 0u)
       {
         // Reposition the inner join vertices at the miter-clip
         // positions. Leave the outer join vertices as duplicates on the
@@ -666,7 +670,7 @@ INLINE bool unpack_tessellated_path_vertex(
       float clipDistance = (clipAARadius - dot(pt, bisector)) /
                            (bisectPixelWidth * (AA_RADIUS * 2.));
   #ifndef @RENDER_MODE_DEPTH_STENCIL
-      if ((contourIDWithFlags & LEFT_JOIN_CONTOUR_FLAG) != 0u)
+      if ((contourIDWithFlags & TESS_FLAG_LEFT_JOIN) != 0u)
         outCoverages.y = clipDistance;
       else
         outCoverages.x = clipDistance;
@@ -717,7 +721,8 @@ INLINE bool unpack_tessellated_path_vertex(
       // we're a flat edge, so initialize it with fillCoverage.
       outCoverages.w = fillCoverage;
 
-      if ((contourIDWithFlags & JOIN_TYPE_MASK) == FEATHER_JOIN_CONTOUR_FLAG &&
+      if ((contourIDWithFlags & TESS_MASK_JOIN_TYPE) ==
+              TESS_FLAG_FEATHER_JOIN &&
           vertexType == STROKE_VERTEX)
       {
         // Feathered corners are symmetric; swap the first and second
@@ -798,8 +803,10 @@ INLINE bool unpack_tessellated_path_vertex(
       }
     }
 
-    if (bool(contourIDWithFlags & MIRRORED_CONTOUR_CONTOUR_FLAG) !=
-        bool(contourIDWithFlags & NEGATE_PATH_FILL_COVERAGE_FLAG))
+    if (isExactlyOneFlagSet(
+            contourIDWithFlags,
+            TESS_FLAG_MIRRORED,
+            TESS_FLAG_NEGATE_FILL_COVERAGE))
     {
       // Effectively: outCoverages.x = -outCoverages.x
       //
@@ -815,7 +822,7 @@ INLINE bool unpack_tessellated_path_vertex(
 
     // If we're actually drawing a triangle strip, throw away the entire
     // patch except the fan triangles.
-    if ((contourIDWithFlags & RETROFIT_TRI_STRIP_CONTOUR_FLAG) != 0u &&
+    if ((contourIDWithFlags & TESS_FLAG_RETROFIT_TRI_STRIP) != 0u &&
         vertexType != FAN_VERTEX)
     {
       discardVertex = true;
@@ -853,7 +860,9 @@ INLINE float2 unpack_interior_triangle_vertex(
         VERTEX_CONTEXT_DECL)
 {
   outPathID = floatBitsToUint(triangleVertex.z) & 0xffffu;
-  uint4 pathData = STORAGE_BUFFER_LOAD4(@pathBuffer, outPathID * 4u + 1u);
+  uint4 pathData = STORAGE_BUFFER_LOAD4(
+      @pathBuffer,
+      outPathID * PATH_DATA_ELEMENT_COUNT + 1u);
   #ifdef @RENDER_MODE_DEPTH_STENCIL
   outPathZIndex = cast_uint_to_ushort(pathData.z >> 16u);
   #else
@@ -861,8 +870,8 @@ INLINE float2 unpack_interior_triangle_vertex(
   #endif
   float2 vertexPos = triangleVertex.xy;
   // FEATHER_ATLAS_BLIT draws vertices in screen space.
-  float2x2 M = make_float2x2(
-      uintBitsToFloat(STORAGE_BUFFER_LOAD4(@pathBuffer, outPathID * 4u)));
+  float2x2 M = make_float2x2(uintBitsToFloat(
+      STORAGE_BUFFER_LOAD4(@pathBuffer, outPathID * PATH_DATA_ELEMENT_COUNT)));
   float2 translate = uintBitsToFloat(pathData.xy);
   vertexPos = MUL(M, vertexPos) + translate;
   return vertexPos;
@@ -881,13 +890,20 @@ INLINE float2 unpack_atlas_coverage_vertex(
   outPathID = floatBitsToUint(triangleVertex.z) & 0xffffu;
   #ifdef @RENDER_MODE_DEPTH_STENCIL
   outPathZIndex = cast_uint_to_ushort(
-      STORAGE_BUFFER_LOAD4(@pathBuffer, outPathID * 4u + 1u).z >> 16u);
+      STORAGE_BUFFER_LOAD4(
+          @pathBuffer,
+          outPathID * PATH_DATA_ELEMENT_COUNT + 1u)
+          .z >>
+      16u);
   #endif
   float2 vertexPos = triangleVertex.xy;
   // outAtlasCoord tells the fragment shader where to fetch coverage from the
   // atlas, when using atlas coverage.
   float3 atlasTransform = uintBitsToFloat(
-      STORAGE_BUFFER_LOAD4(@pathBuffer, outPathID * 4u + 3u).xyz);
+      STORAGE_BUFFER_LOAD4(
+          @pathBuffer,
+          outPathID * PATH_DATA_ELEMENT_COUNT + 2u)
+          .xyz);
   outAtlasCoord = (vertexPos * atlasTransform.x + atlasTransform.yz) *
                   uniforms.atlasTextureInverseSize;
   return vertexPos;

@@ -8,6 +8,7 @@ using namespace rive;
 #include "rive/math/rectangles_to_contour.hpp"
 #include "rive/math/transform_components.hpp"
 #include "rive/text/text_style_background.hpp"
+#include "rive/text/text_style_decoration.hpp"
 #include "rive/text/text_style_paint.hpp"
 #include "rive/text/text_value_run.hpp"
 #include "rive/text/text_modifier_group.hpp"
@@ -269,20 +270,31 @@ void Text::clearRenderStyles()
   {
     entry.second->rewind();
   }
-  for (TextStyleBackground* background : m_globalBackgrounds)
+  for (TextStylePaint* style : m_adornedGlobalStyles)
   {
-    background->resetPath();
+    if (style->background() != nullptr)
+    {
+      style->background()->resetPath();
+    }
+    for (TextStyleDecoration* decoration : style->decorations())
+    {
+      decoration->resetPath();
+    }
   }
-  m_globalBackgrounds.clear();
+  m_adornedGlobalStyles.clear();
 
-  // Backgrounds reset off the child list; a style whose glyphs are all
-  // emoji never enters m_renderStyles.
+  // Backgrounds and decorations reset off the child list; a style whose
+  // glyphs are all emoji never enters m_renderStyles.
   buildTextStylePaints();
   for (TextStylePaint* style : m_textStylePaints)
   {
     if (style->background() != nullptr)
     {
       style->background()->resetPath();
+    }
+    for (TextStyleDecoration* decoration : style->decorations())
+    {
+      decoration->resetPath();
     }
   }
 
@@ -292,10 +304,41 @@ void Text::clearRenderStyles()
   }
 }
 
-// Vertical trim: the ascent above the first line's cap- or x-height and the
-// descent below the last line's baseline (or natural descent) that should be
-// removed from the box. Glyph layout is unchanged. Shared by computeBoundsInfo
-// (rendering) and measure (layout), so it operates on supplied lines/shape.
+// Vertical extent of the glyph outlines on [line] (y-down, relative to its
+// baseline). Empty when nothing on the line draws, like a line of spaces.
+static Font::InkExtents lineInkExtents(
+    const Paragraph& paragraph,
+    const GlyphLine& line)
+{
+  Font::InkExtents ink = {
+      std::numeric_limits<float>::max(),
+      std::numeric_limits<float>::lowest()};
+  for (uint32_t r = line.startRunIndex; r <= line.endRunIndex; ++r)
+  {
+    const GlyphRun& run = paragraph.runs[r];
+    uint32_t start = r == line.startRunIndex ? line.startGlyphIndex : 0;
+    uint32_t end = r == line.endRunIndex ? line.endGlyphIndex
+                                         : (uint32_t)run.glyphs.size();
+    for (uint32_t i = start; i < end; ++i)
+    {
+      Font::InkExtents glyph = run.font->glyphInkExtents(run.glyphs[i]);
+      if (glyph.empty())
+      {
+        continue;
+      }
+      float y = run.offsets[i].y;
+      ink.top = std::min(ink.top, y + glyph.top * run.size);
+      ink.bottom = std::max(ink.bottom, y + glyph.bottom * run.size);
+    }
+  }
+  return ink;
+}
+
+// Vertical trim: the ascent above the first line's cap-height, x-height or
+// highest outline and the descent below the last line's baseline, natural
+// descent or lowest outline that should be removed from the box. Glyph layout
+// is unchanged. Shared by computeBoundsInfo (rendering) and measure (layout),
+// so it operates on supplied lines/shape.
 static void computeVerticalTrim(
     const SimpleArray<SimpleArray<GlyphLine>>& lines,
     const SimpleArray<Paragraph>& shape,
@@ -312,7 +355,19 @@ static void computeVerticalTrim(
     return;
   }
 
-  if (trimTop != TextTrimTop::none && !lines.front().empty())
+  if (trimTop == TextTrimTop::ink && !lines.front().empty())
+  {
+    // Unlike the font's metrics, an outline can reach above the line (stacked
+    // accents taller than the font's ascent), so this trim goes negative
+    // there and grows the box to keep the glyph inside it.
+    const GlyphLine& firstLine = lines.front().front();
+    Font::InkExtents ink = lineInkExtents(shape[0], firstLine);
+    if (!ink.empty())
+    {
+      topTrim = (firstLine.baseline + ink.top) - firstLine.top;
+    }
+  }
+  else if (trimTop != TextTrimTop::none && !lines.front().empty())
   {
     const GlyphLine& firstLine = lines.front().front();
     const Paragraph& firstParagraph = shape[0];
@@ -346,6 +401,16 @@ static void computeVerticalTrim(
       {
         // Box bottom at the baseline: remove the whole descent.
         bottomTrim = std::max(0.0f, descentBand);
+      }
+      else if (trimBottom == TextTrimBottom::ink)
+      {
+        // Box bottom at the lowest outline, which hangs below the line when
+        // the line height is shorter than the glyphs, growing the box.
+        Font::InkExtents ink = lineInkExtents(shape[p], lastLine);
+        if (!ink.empty())
+        {
+          bottomTrim = descentBand - ink.bottom;
+        }
       }
       else
       {
@@ -427,8 +492,8 @@ TextBoundsInfo Text::computeBoundsInfo()
   auto totalHeight = ellipsisLine > 0 ? ellipsedHeight : y;
   isEllipsisLineLast = lastLineIndex == ellipsisLine;
 
-  // Vertical trim: shrink the box to the chosen cap/x-height + baseline band.
-  // Glyph layout is unchanged; fixed sizing keeps its authored box.
+  // Vertical trim: fit the box to the chosen top and bottom edges. Glyph
+  // layout is unchanged; fixed sizing keeps its authored box.
   float topTrim = 0.0f;
   float bottomTrim = 0.0f;
   if (effectiveSizing() != TextSizing::fixed)
@@ -908,11 +973,18 @@ void Text::buildRenderStyles()
   }
 
   // Step 6: add the glyphs to render paths. Shift content up by topTrim so
-  // the first line's cap-height line aligns with the (trimmed) box top.
+  // the first line's trim edge aligns with the (trimmed) box top.
   float curY = minY - topTrim;
   int lineIndex = 0;
   int paragraphIndex = 0;
   float minX = std::numeric_limits<float>::max();
+  // Decorations measure from their style's font, not the glyph's, so a
+  // fallback (emoji) glyph doesn't step the line. Resolved once per style.
+  const TextStylePaint* decorationStyle = nullptr;
+  // The global style last remembered in m_adornedGlobalStyles, so a run of
+  // glyphs in one style doesn't search the list for each.
+  const TextStylePaint* lastAdornedGlobalStyle = nullptr;
+  rcp<Font> decorationFont;
 
   for (const SimpleArray<GlyphLine>& paragraphLines : m_lines)
   {
@@ -943,10 +1015,19 @@ void Text::buildRenderStyles()
           isEllipsisLineLast,
           &m_ellipsisRun,
           renderY));
+      // A justified paragraph's lines fill the width, all but its last.
+      if (align() == TextAlign::justify && &line != &paragraphLines.back() &&
+          ellipsisLine != lineIndex)
+      {
+        m_orderedLines.back().justify(
+            m_styledText.unichars(),
+            effectiveWidth());
+      }
+      const OrderedLine& orderedLine = m_orderedLines.back();
 
-      float curX = m_orderedLines.back().startX();
+      float curX = orderedLine.startX();
       minX = std::min(curX, minX);
-      for (auto glyphItr : m_orderedLines.back())
+      for (auto glyphItr : orderedLine)
       {
         const GlyphRun* run = std::get<0>(glyphItr);
         size_t glyphIndex = std::get<1>(glyphItr);
@@ -955,7 +1036,7 @@ void Text::buildRenderStyles()
         const Vec2D& offset = run->offsets[glyphIndex];
 
         GlyphID glyphId = run->glyphs[glyphIndex];
-        float advance = run->advances[glyphIndex];
+        float advance = orderedLine.advance(*run, (uint32_t)glyphIndex);
 
         // Step 6.1: translate to the glyph's origin and scale.
         Vec2D curPos(curX, renderY);
@@ -1050,6 +1131,15 @@ void Text::buildRenderStyles()
           }
         }
 
+        // A global style's background and decorations aren't this Text's
+        // children: remember the style to reset, update and draw them.
+        if (style != lastAdornedGlobalStyle && style->parent() != this &&
+            (style->background() != nullptr || !style->decorations().empty()))
+        {
+          m_adornedGlobalStyles.pushUnique(style);
+          lastAdornedGlobalStyle = style;
+        }
+
         // Bounds of the glyph
         if (textValueRun->isHitTarget() || style->background() != nullptr)
         {
@@ -1064,19 +1154,27 @@ void Text::buildRenderStyles()
           }
           if (style->background() != nullptr)
           {
-            TextStyleBackground* background = style->background();
-            // A global style's background isn't one of this
-            // Text's children: remember it to reset, update and
-            // draw it.
-            if (style->parent() != this &&
-                std::find(
-                    m_globalBackgrounds.begin(),
-                    m_globalBackgrounds.end(),
-                    background) == m_globalBackgrounds.end())
-            {
-              m_globalBackgrounds.push_back(background);
-            }
-            background->addRect(glyphBounds);
+            style->background()->addRect(glyphBounds);
+          }
+        }
+        if (!style->decorations().empty())
+        {
+          if (style != decorationStyle)
+          {
+            decorationStyle = style;
+            decorationFont = style->font();
+          }
+          const Font* metricsFont = decorationFont != nullptr
+                                        ? decorationFont.get()
+                                        : font;
+          for (TextStyleDecoration* decoration : style->decorations())
+          {
+            decoration->addGlyph(
+                curX,
+                curX + advance,
+                renderY,
+                metricsFont,
+                run->size);
           }
         }
         curX += advance;
@@ -1181,10 +1279,30 @@ skipLines:
       background->propagateOpacity(renderOpacity());
     }
   }
-  for (TextStyleBackground* background : m_globalBackgrounds)
+  for (TextStylePaint* style : m_adornedGlobalStyles)
   {
-    background->updatePath();
-    background->propagateOpacity(renderOpacity());
+    TextStyleBackground* background = style->background();
+    if (background != nullptr)
+    {
+      background->updatePath();
+      background->propagateOpacity(renderOpacity());
+    }
+  }
+  for (TextStylePaint* style : m_textStylePaints)
+  {
+    for (TextStyleDecoration* decoration : style->decorations())
+    {
+      decoration->updatePath();
+      decoration->propagateOpacity(renderOpacity());
+    }
+  }
+  for (TextStylePaint* style : m_adornedGlobalStyles)
+  {
+    for (TextStyleDecoration* decoration : style->decorations())
+    {
+      decoration->updatePath();
+      decoration->propagateOpacity(renderOpacity());
+    }
   }
   // Drop the geometry of shared paints this build no longer drew.
   m_sharedGeometry.erase(
@@ -1246,14 +1364,21 @@ void Text::draw(Renderer* renderer)
       background->draw(renderer, worldTransform);
     }
   }
-  for (TextStyleBackground* background : m_globalBackgrounds)
+  for (TextStylePaint* style : m_adornedGlobalStyles)
   {
-    background->draw(renderer, worldTransform);
+    TextStyleBackground* background = style->background();
+    if (background != nullptr)
+    {
+      background->draw(renderer, worldTransform);
+    }
   }
   if (m_selectionController != nullptr)
   {
     m_selectionController->draw(this, renderer);
   }
+  // Underlines sit behind the glyphs (their descenders cross them), as CSS
+  // paints them; strikethroughs draw over the glyphs below.
+  drawDecorations(renderer, worldTransform, false);
   for (auto& cmd : m_drawCommands)
   {
     if (cmd.type == TextDrawCommand::kStylePath)
@@ -1277,9 +1402,37 @@ void Text::draw(Renderer* renderer)
       drawColorGlyph(renderer, cmd.colorGlyph, worldTransform);
     }
   }
+  drawDecorations(renderer, worldTransform, true);
   if (needsSaveOperation())
   {
     renderer->restore();
+  }
+}
+
+void Text::drawDecorations(
+    Renderer* renderer,
+    const Mat2D& worldTransform,
+    bool overGlyphs)
+{
+  for (TextStylePaint* style : m_textStylePaints)
+  {
+    for (TextStyleDecoration* decoration : style->decorations())
+    {
+      if (decoration->drawsOverGlyphs() == overGlyphs)
+      {
+        decoration->draw(renderer, worldTransform);
+      }
+    }
+  }
+  for (TextStylePaint* style : m_adornedGlobalStyles)
+  {
+    for (TextStyleDecoration* decoration : style->decorations())
+    {
+      if (decoration->drawsOverGlyphs() == overGlyphs)
+      {
+        decoration->draw(renderer, worldTransform);
+      }
+    }
   }
 }
 
@@ -1804,6 +1957,30 @@ void Text::updateHostedDataBinds()
   }
 }
 
+void Text::markInstancesQuiet(Artboard* host)
+{
+  for (auto& style : m_onDemandStyles)
+  {
+    if (auto instance = style->instance())
+    {
+      instance->markQuiet(host);
+    }
+  }
+}
+
+bool Text::instancesMarkedQuiet() const
+{
+  for (auto& style : m_onDemandStyles)
+  {
+    auto instance = style->instance();
+    if (instance != nullptr && !instance->markedQuiet())
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 TextStyleReference* Text::styleReferenceNamed(const std::string& name)
 {
   for (auto child : children())
@@ -2144,15 +2321,39 @@ SimpleArray<SimpleArray<GlyphLine>> Text::BreakLines(
     TextWordBreak wordBreak,
     float minAlignWidth)
 {
+  SimpleArray<SimpleArray<GlyphLine>> lines(paragraphs.size());
+  BreakLines(
+      paragraphs,
+      lines,
+      0,
+      paragraphs.size(),
+      width,
+      align,
+      wrap,
+      wordBreak,
+      minAlignWidth);
+  return lines;
+}
+
+void Text::BreakLines(
+    const SimpleArray<Paragraph>& paragraphs,
+    SimpleArray<SimpleArray<GlyphLine>>& lines,
+    size_t first,
+    size_t end,
+    float width,
+    TextAlign align,
+    TextWrap wrap,
+    TextWordBreak wordBreak,
+    float minAlignWidth)
+{
   bool autoWidth = width == -1.0f;
+  assert(!autoWidth || (first == 0 && end == paragraphs.size()));
   float paragraphWidth = width;
 
-  SimpleArray<SimpleArray<GlyphLine>> lines(paragraphs.size());
-
-  size_t paragraphIndex = 0;
-  for (auto& para : paragraphs)
+  for (size_t i = first; i < end; i++)
   {
-    lines[paragraphIndex] = GlyphLine::BreakLines(
+    const Paragraph& para = paragraphs[i];
+    lines[i] = GlyphLine::BreakLines(
         para.runs,
         (autoWidth || wrap == TextWrap::noWrap) ? -1.0f : width,
         wordBreak);
@@ -2160,25 +2361,22 @@ SimpleArray<SimpleArray<GlyphLine>> Text::BreakLines(
     {
       paragraphWidth = std::max(
           paragraphWidth,
-          GlyphLine::ComputeMaxWidth(lines[paragraphIndex], para.runs));
+          GlyphLine::ComputeMaxWidth(lines[i], para.runs));
     }
-    paragraphIndex++;
   }
   // Align within the field when it's wider than the text; text that
   // overflows the field aligns within itself (effectively left aligned).
   paragraphWidth = std::max(paragraphWidth, minAlignWidth);
-  paragraphIndex = 0;
-  for (auto& para : paragraphs)
+  for (size_t i = first; i < end; i++)
   {
     GlyphLine::ComputeLineSpacing(
-        paragraphIndex == 0,
-        lines[paragraphIndex],
-        para.runs,
+        i == 0,
+        lines[i],
+        paragraphs[i].runs,
         paragraphWidth,
-        align);
-    paragraphIndex++;
+        align,
+        paragraphs[i].baseDirection());
   }
-  return lines;
 }
 
 bool Text::modifierRangesNeedShape() const
@@ -2373,6 +2571,22 @@ void Text::update(ComponentDirt value)
       if (style->background() != nullptr)
       {
         style->background()->propagateOpacity(renderOpacity());
+      }
+      for (TextStyleDecoration* decoration : style->decorations())
+      {
+        decoration->propagateOpacity(renderOpacity());
+      }
+    }
+    // Global styles' backgrounds and decorations too.
+    for (TextStylePaint* style : m_adornedGlobalStyles)
+    {
+      if (style->background() != nullptr)
+      {
+        style->background()->propagateOpacity(renderOpacity());
+      }
+      for (TextStyleDecoration* decoration : style->decorations())
+      {
+        decoration->propagateOpacity(renderOpacity());
       }
     }
   }
@@ -2761,6 +2975,8 @@ void Text::styleReferenceDidChange() {}
 void Text::hostDataContext(rcp<DataContext> value) {}
 void Text::relinkHostDataContext() {}
 void Text::updateHostedDataBinds() {}
+void Text::markInstancesQuiet(Artboard* host) {}
+bool Text::instancesMarkedQuiet() const { return true; }
 bool Text::advanceComponent(float elapsedSeconds, AdvanceFlags flags)
 {
   return false;
@@ -2944,7 +3160,9 @@ bool Text::layoutOwnsWidth() const
 TextAlign Text::align() const
 {
   auto val = (TextAlign)alignValue();
-  if (m_layoutDirection == LayoutDirection::inherit || val == TextAlign::center)
+  // A layout's direction doesn't move centered or justified text.
+  if (m_layoutDirection == LayoutDirection::inherit ||
+      val == TextAlign::center || val == TextAlign::justify)
   {
     return val;
   }

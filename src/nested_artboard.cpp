@@ -114,8 +114,9 @@ void NestedArtboard::cloneReferencesInto(NestedArtboard* clone) const
     return;
   }
   // A clone of a mounted bindable's instance needs that bindable's file as
-  // much as the instance does.
+  // much as the instance does, and binds the same view model instance.
   clone->m_mountedBindable = m_mountedBindable;
+  clone->m_ownViewModelInstance = m_ownViewModelInstance;
   clone->referencedArtboard(m_referencedArtboard->instance().release());
 }
 
@@ -294,18 +295,24 @@ void NestedArtboard::clearNestedAnimations()
 void NestedArtboard::updateArtboard(
     ViewModelInstanceArtboard* viewModelInstanceArtboard)
 {
+  swapArtboard(viewModelInstanceArtboard, true);
+}
+
+void NestedArtboard::swapArtboard(
+    ViewModelInstanceArtboard* viewModelInstanceArtboard,
+    bool mount)
+{
   // A VM artboard swap means this host is data-bound.
   m_hostFlags |= NestedArtboardHostFlags::artboardDataBound;
 
-  // Resolve the swap target BEFORE tearing anything down. asset == nullptr
-  // and propertyValue == -1 is the user explicitly clearing the artboard (a
-  // real "set to null"); any OTHER unresolvable id must leave the currently
-  // displayed artboard — and its focus tree — untouched, rather than blanking
-  // focus for content that stays on screen. findArtboard has no side effects,
-  // so resolving it early is safe.
+  // Resolve the swap target BEFORE tearing anything down. An empty value is
+  // the user explicitly clearing the artboard (a real "set to null"); any
+  // OTHER unresolvable id must leave the currently displayed artboard — and
+  // its focus tree — untouched, rather than blanking focus for content that
+  // stays on screen. findArtboard has no side effects, so resolving it early
+  // is safe.
   bool explicitNull = viewModelInstanceArtboard != nullptr &&
-                      viewModelInstanceArtboard->asset() == nullptr &&
-                      viewModelInstanceArtboard->propertyValue() == -1;
+                      viewModelInstanceArtboard->isEmpty();
   Artboard* artboard = explicitNull ? nullptr
                                     : findArtboard(
                                           viewModelInstanceArtboard,
@@ -331,7 +338,7 @@ void NestedArtboard::updateArtboard(
   clearNestedAnimations();
   m_boundNestedStateMachine = nullptr;
 
-  if (explicitNull)
+  if (explicitNull || !mount)
   {
     // Only detach a non-owned reference; an owned instance must be
     // destroyed with m_host intact so ~LayoutComponent can clean the
@@ -343,6 +350,7 @@ void NestedArtboard::updateArtboard(
     m_referencedArtboard = nullptr;
     m_Instance = nullptr;
     m_mountedBindable = nullptr;
+    m_ownViewModelInstance = nullptr;
     if (m_meshHost != nullptr)
     {
       m_meshHost->resetRaster();
@@ -350,7 +358,11 @@ void NestedArtboard::updateArtboard(
     // Nothing mounted means nothing to sync from again, so the masks hear
     // about the empty host now or never.
     invalidateLayerMasks();
-    setActiveViewModelInstance(nullptr, false);
+    // A swap leaves the stateful instance to the next mount.
+    if (explicitNull)
+    {
+      setActiveViewModelInstance(nullptr, false);
+    }
     return;
   }
 
@@ -420,11 +432,11 @@ void NestedArtboard::updateArtboard(
       m_hostFlags &= ~NestedArtboardHostFlags::pendingStatefulBinding;
     }
 
-    if (viewModelInstanceArtboard->boundViewModelInstance())
+    m_ownViewModelInstance = viewModelInstanceArtboard
+                                 ->boundViewModelInstance();
+    if (m_ownViewModelInstance != nullptr)
     {
-      bindViewModelInstance(
-          viewModelInstanceArtboard->boundViewModelInstance(),
-          m_dataContext);
+      bindViewModelInstance(m_viewModelInstance, m_dataContext);
     }
     else if (tryScheduleBindStateful())
     {
@@ -454,12 +466,11 @@ void NestedArtboard::updateArtboard(
       auto* smi = m_boundNestedStateMachine->stateMachineInstance();
       if (smi != nullptr && smi->focusManager() != parentFM)
       {
-        smi->setExternalFocusManager(parentFM);
+        smi->setExternalFocusManager(parentFM, /*buildTree=*/false);
       }
     }
-    // Re-home the nested instance's focus tree under the host's scope.
-    // setExternalFocusManager above rebuilds the nested tree at the
-    // manager root, so scope placement must be the final write.
+    // Build the nested instance's focus tree under the host's scope. The
+    // wiring above left it unbuilt, so this is its one build.
     syncNestedFocusTree(FocusData::findClosestFocusNode(this));
 
     // Register the swapped-in instance with the host's semantic manager,
@@ -589,14 +600,19 @@ void NestedArtboard::syncNestedFocusTree(
   // this manager and was not just re-wired (forceRebuild): rebuilding an
   // untouched nested instance clears focus resting inside it, while the scope
   // placement above already keeps tab order correct. forceRebuild is set
-  // after setExternalFocusManager (which rebuilds at the manager root) or on
-  // a swap.
+  // after setExternalFocusManager (which leaves the tree unbuilt, or built at
+  // the manager root) or on a swap.
   if (!forceRebuild && nestedInstance->focusManager() == parentFM)
   {
     return;
   }
 
-  nestedInstance->cleanupFocusTree();
+  // A deferred tree was torn down when the manager was wired and has not
+  // been built since: there is nothing to clean up.
+  if (!nestedInstance->focusTreeDeferred())
+  {
+    nestedInstance->cleanupFocusTree();
+  }
   // Under the scope when data-bound, else under fallbackParent (the caller's
   // resolved closest ancestor).
   nestedInstance->buildFocusTree(
@@ -1024,6 +1040,12 @@ void NestedArtboard::internalDataContext(rcp<DataContext> value)
     return;
   }
 
+  if (m_ownViewModelInstance != nullptr)
+  {
+    bindViewModelInstance(nullptr, value);
+    return;
+  }
+
   if (!m_globalViewModelInstances.empty())
   {
     auto list = buildVMIList(nullptr, m_globalViewModelInstances);
@@ -1057,7 +1079,7 @@ void NestedArtboard::relinkDataContext(rcp<ViewModelInstance> viewModelInstance)
   if (instance && !isStateful())
   {
     auto dataContext = instance->dataContext();
-    if (dataContext != nullptr)
+    if (dataContext != nullptr && m_ownViewModelInstance == nullptr)
     {
       if (dataContext->mainViewModelInstance() != viewModelInstance)
       {
@@ -1129,6 +1151,15 @@ void NestedArtboard::bindViewModelInstance(
     return;
   }
 
+  if (m_ownViewModelInstance != nullptr)
+  {
+    viewModelInstance = m_ownViewModelInstance;
+    if (foreignFile() != nullptr)
+    {
+      // Its file's view model ids and root are not the host's.
+      parent = nullptr;
+    }
+  }
   // Non-stateful with a passed VMI or nested globals: build composite DC.
   if (viewModelInstance != nullptr || !m_globalViewModelInstances.empty())
   {
@@ -1413,7 +1444,7 @@ void NestedArtboard::remount()
     return;
   }
   // The outgoing instance leaves the trees it joined while it is whole, as
-  // in updateArtboard.
+  // in swapArtboard.
   m_Instance->cleanupFocusTree();
   m_Instance->cleanupSemanticTree();
   // The nested animations' instances run on the outgoing artboard, so they
@@ -1448,6 +1479,11 @@ void NestedArtboard::referencedArtboard(Artboard* artboard)
   ArtboardReferencer::referencedArtboard(artboard);
   nest(artboard);
   tryScheduleBindStateful();
+}
+
+AABB NestedArtboard::localBounds() const
+{
+  return m_Instance != nullptr ? m_Instance->bounds() : AABB();
 }
 
 BoundsFidelity NestedArtboard::paintedWorldBounds(AABB* out)

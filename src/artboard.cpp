@@ -36,6 +36,7 @@
 #include "rive/factory.hpp"
 #include "rive/renderer.hpp"
 #include "rive/artboard_host.hpp"
+#include "rive/span.hpp"
 #include "rive/shapes/paint/shape_paint.hpp"
 #include "rive/shapes/paint/paint_image.hpp"
 #include "rive/watermark.hpp"
@@ -74,6 +75,7 @@
 #include "rive/scripted/scripted_object.hpp"
 #include "rive/scripted/scripted_interpolator.hpp"
 #include "rive/scripted/scripted_data_converter.hpp"
+#include "rive/scripted/scripted_read_tracker.hpp"
 #include "rive/data_bind/converters/data_converter_group.hpp"
 #include "rive/data_bind/converters/data_converter_group_item.hpp"
 #ifdef WITH_RIVE_SCRIPTING
@@ -95,6 +97,7 @@
 #include <cmath>
 #endif
 
+#include <mutex>
 #include <set>
 #include <unordered_map>
 
@@ -117,9 +120,9 @@ struct ArtboardScriptedInterpolators
 uint64_t Artboard::sm_frameId = 0;
 #ifdef TESTING
 uint64_t Artboard::sm_layoutPassCount = 0;
-uint64_t Artboard::sm_dirtNotifications = 0;
+std::atomic<uint64_t> Artboard::sm_dirtNotifications{0};
 uint64_t Artboard::sm_collapsedRunSkips = 0;
-uint64_t Artboard::sm_focusTreeBuilds = 0;
+std::atomic<uint64_t> Artboard::sm_focusTreeBuilds{0};
 #endif
 
 Artboard::Artboard()
@@ -182,17 +185,18 @@ Artboard::~Artboard()
   }
 
 #ifdef WITH_RIVE_AUDIO
-#ifdef EXTERNAL_RIVE_AUDIO_ENGINE
-  auto audioEngine = m_audioEngine != nullptr
-                         ? m_audioEngine
-                         : AudioEngine::RuntimeEngine(false);
-#else
-  auto audioEngine = AudioEngine::RuntimeEngine(false);
-#endif
-  if (audioEngine)
+  auto runtimeEngine = AudioEngine::RuntimeEngine(false);
+  if (runtimeEngine)
   {
-    audioEngine->stop(this);
+    runtimeEngine->stop(this);
   }
+#ifdef EXTERNAL_RIVE_AUDIO_ENGINE
+  // A script's sound plays on the runtime engine, not the artboard's own.
+  if (m_audioEngine != nullptr && m_audioEngine != runtimeEngine)
+  {
+    m_audioEngine->stop(this);
+  }
+#endif
 #endif
   // Layouts here, and in the nested artboards and list items below them,
   // only borrow these clones, and none of them calls an interpolator while
@@ -1411,16 +1415,28 @@ Component* Artboard::componentForOrderEntry(
 const std::vector<Artboard::DependencyOrderEntry>* Artboard::
     dependencyOrderRecipe() const
 {
-  switch (m_RecipeState)
+  // The first instance of a source builds its recipe, and instances of one
+  // source can be made on several threads at once. Two builds sharing the
+  // recipe would clear each other's entries and both take the unusable path,
+  // one freeing the recipe while the other still writes into it. So builds
+  // run one at a time, and the state is published only once a build is done.
+  RecipeState state = m_RecipeState.load(std::memory_order_acquire);
+  if (state == RecipeState::unbuilt)
   {
-    case RecipeState::valid:
-      return m_DependencyOrderRecipe.get();
-    case RecipeState::unusable:
-      return nullptr;
-    case RecipeState::unbuilt:
-      break;
+    static std::mutex buildMutex;
+    std::lock_guard<std::mutex> lock(buildMutex);
+    state = m_RecipeState.load(std::memory_order_relaxed);
+    if (state == RecipeState::unbuilt)
+    {
+      state = buildDependencyOrderRecipe();
+      m_RecipeState.store(state, std::memory_order_release);
+    }
   }
+  return state == RecipeState::valid ? m_DependencyOrderRecipe.get() : nullptr;
+}
 
+Artboard::RecipeState Artboard::buildDependencyOrderRecipe() const
+{
   // No reverse Component* -> index map is needed: sortDependencies() has
   // already stamped every component in m_DependencyOrder with its position
   // via m_GraphOrder, so one walk of m_Objects can scatter each entry
@@ -1483,11 +1499,9 @@ const std::vector<Artboard::DependencyOrderEntry>* Artboard::
     // Something in the order isn't addressable as index/slot (or the
     // graph-order stamps disagree). Don't emit a partial order.
     m_DependencyOrderRecipe.reset();
-    m_RecipeState = RecipeState::unusable;
-    return nullptr;
+    return RecipeState::unusable;
   }
-  m_RecipeState = RecipeState::valid;
-  return m_DependencyOrderRecipe.get();
+  return RecipeState::valid;
 }
 
 bool Artboard::replaySourceDependencyOrder(const Artboard* source)
@@ -1537,10 +1551,18 @@ void Artboard::sortDependencies()
   {
     component->m_GraphOrder = graphOrder++;
   }
+  // This artboard isn't shared yet while it sorts (a source sorts as it
+  // decodes, before anything instances it), so no lock is needed here.
   m_DependencyOrderRecipe.reset();
-  m_RecipeState = RecipeState::unbuilt;
+  m_RecipeState.store(RecipeState::unbuilt, std::memory_order_relaxed);
   m_collapsedRunsDirty = true;
   m_Dirt |= ComponentDirt::Components;
+#ifdef WITH_RIVE_SCRIPTING
+  if (m_readTracker != nullptr)
+  {
+    m_readTracker->dependencyOrderChanged(m_DependencyOrder.size());
+  }
+#endif
 }
 
 void Artboard::addObject(Core* object) { m_Objects.push_back(object); }
@@ -1559,6 +1581,41 @@ void Artboard::addScriptedObject(ScriptedObject* object)
 {
   m_ScriptedObjects.push_back(object);
 }
+
+#ifdef WITH_RIVE_SCRIPTING
+ScriptedReadTracker* Artboard::makeReadTracker()
+{
+  if (m_readTracker == nullptr)
+  {
+    m_readTracker = std::unique_ptr<ScriptedReadTracker>(
+        new ScriptedReadTracker(m_DependencyOrder.size()));
+  }
+  return m_readTracker.get();
+}
+
+void Artboard::scriptWroteWorldTransform(Component* component)
+{
+  // The update or advance running is due again once it finishes when it
+  // read this before writing it.
+  bool due = ScriptedObject::wroteAfterRead(
+      component,
+      ComponentDirt::WorldTransform);
+  if (m_readTracker != nullptr)
+  {
+    m_readTracker->updated(
+        component,
+        ComponentDirt::WorldTransform,
+        ++m_updateSerial);
+    due = due || m_readTracker->hasDue();
+  }
+  // The next update pass runs them, when there is one to run; a write in
+  // draw comes after this frame's.
+  if (due)
+  {
+    m_Dirt |= ComponentDirt::Components;
+  }
+}
+#endif
 
 ScriptedInterpolator* Artboard::statefulInterpolator(
     const ScriptedInterpolator* source)
@@ -1804,6 +1861,29 @@ void Artboard::onComponentDirty(Component* component)
   }
 }
 
+void Artboard::collapseChanged(Component* component)
+{
+  m_collapsedRunsDirty = true;
+#ifdef WITH_RIVE_SCRIPTING
+  // The update pass skips a collapsed component, so it never reports what
+  // collapsing one changed: a collapsed shape measures without its paths,
+  // and its path composer, where a read of its box is tracked too,
+  // collapses with it and doesn't update either.
+  if (m_readTracker != nullptr &&
+      m_readTracker->isRead(component->graphOrder()))
+  {
+    m_readTracker->updated(
+        component,
+        ComponentDirt::Collapsed,
+        ++m_updateSerial);
+    if (m_readTracker->hasDue())
+    {
+      m_Dirt |= ComponentDirt::Components;
+    }
+  }
+#endif
+}
+
 // Not in the dependency graph: draw and hit test read selfTransform(). Redraw
 // without content dirt (a cascade hides children's same-frame dirt behind
 // addDirt's dedupe); semantics re-read their bounds through the boundary.
@@ -1966,15 +2046,19 @@ void Artboard::wakeQuietRow()
   {
     m_host->hostedRowWoke(this, row);
   }
+  else if (m_quietOwner != nullptr)
+  {
+    m_quietOwner->wakeIfQuietRow();
+  }
 }
 
 AdvancingComponent::QuietState Artboard::rowQuietState()
 {
   using QuietState = AdvancingComponent::QuietState;
-  // Work this check can't see into: joysticks and scripts. Hosted
-  // artboards and lists answer for themselves below, as advancing
-  // components.
-  if (!m_Joysticks.empty() || !m_ScriptedObjects.empty())
+  // Work this check can't see into: joysticks. Hosted artboards, lists and
+  // scripted drawables and path effects answer for themselves below, as
+  // advancing components.
+  if (!m_Joysticks.empty())
   {
     return QuietState::never;
   }
@@ -2017,6 +2101,11 @@ void Artboard::markHostedQuiet()
       instance->quietHostRow(0);
       instance->markHostedQuiet();
     }
+  }
+  // What components instance for themselves has no host to tell.
+  for (auto consumer : m_hostDataContextConsumers)
+  {
+    consumer->markInstancesQuiet(this);
   }
 }
 
@@ -2156,12 +2245,17 @@ Artboard* Artboard::makeEmptyStandIn() const
   // Artboards are always their first object (Component::import).
   standIn->addObject(standIn);
   standIn->initialize();
+  // Stands in for a body that failed to decode, so it reports the failure
+  // too, as do its instances (see failedToDecode()).
+  standIn->m_sourceState.ensureAllocated()->deferral.failed = true;
   return standIn;
 }
 
 bool Artboard::failedToDecode() const
 {
-  const ArtboardSourceState* state = m_sourceState.get();
+  // Instances share their source's state, as they share its lists (see
+  // animationSource()).
+  const ArtboardSourceState* state = animationSource()->m_sourceState.get();
   return state != nullptr && state->deferral.failed;
 }
 
@@ -2524,6 +2618,12 @@ bool Artboard::updateComponents()
   int step = 0;
   auto count = m_DependencyOrder.size();
   bool didUpdate = false;
+#ifdef WITH_RIVE_SCRIPTING
+  if (m_readTracker != nullptr)
+  {
+    m_readTracker->beginUpdates();
+  }
+#endif
   while (hasDirt(ComponentDirt::Components) && step < maxSteps)
   {
     m_Dirt = m_Dirt & ~ComponentDirt::Components;
@@ -2566,8 +2666,19 @@ bool Artboard::updateComponents()
         continue;
       }
       component->m_Dirt = ComponentDirt::None;
+#ifdef WITH_RIVE_SCRIPTING
+      uint64_t serial = ++m_updateSerial;
+#endif
       component->update(d);
       didUpdate = true;
+#ifdef WITH_RIVE_SCRIPTING
+      // Checked per component, as a scripted update earlier in this pass
+      // can be what starts tracking.
+      if (m_readTracker != nullptr && m_readTracker->isRead(i))
+      {
+        m_readTracker->updated(component, d, serial);
+      }
+#endif
 
       // If the update changed the dirt depth by adding dirt
       // to something before us (in the DAG), early out and
@@ -2578,7 +2689,23 @@ bool Artboard::updateComponents()
       }
     }
     step++;
+#ifdef WITH_RIVE_SCRIPTING
+    // Once the pass settles, the scripted updates that read something it
+    // changed run again, with everything they read current.
+    if (m_readTracker != nullptr && !hasDirt(ComponentDirt::Components))
+    {
+      m_readTracker->runDue();
+    }
+#endif
   }
+#ifdef WITH_RIVE_SCRIPTING
+  // Due again after running again in this call: they run in the next one,
+  // which the artboard reports it needs.
+  if (m_readTracker != nullptr && m_readTracker->hasDue())
+  {
+    m_Dirt |= ComponentDirt::Components;
+  }
+#endif
   if (didUpdate)
   {
     // A draw can consume the change notification before pending updates
@@ -3418,16 +3545,49 @@ void Artboard::drawDrawableRange(
     Drawable* first,
     Drawable* stop)
 {
+#ifndef NDEBUG
+  // In debug builds we're going to do some validation to ensure that this
+  // function on this artboard isn't being called from multiple threads, due to
+  // the shared vector we're using.
+  struct ThreadIDTracker
+  {
+    ThreadIDTracker(Artboard* ab)
+        : m_thisArtboard{ab}
+        , m_hadID{ab->m_drawDrawableRangeThreadID != std::thread::id{}}
+    {
+      if (m_hadID)
+        assert(ab->m_drawDrawableRangeThreadID == std::this_thread::get_id());
+      else
+        ab->m_drawDrawableRangeThreadID = std::this_thread::get_id();
+    }
+
+    ~ThreadIDTracker()
+    {
+      if (!m_hadID)
+        m_thisArtboard->m_drawDrawableRangeThreadID = std::thread::id{};
+    }
+
+    Artboard* m_thisArtboard;
+    bool m_hadID = false;
+  };
+
+  ThreadIDTracker threadIDTracker{this};
+#endif
+
   // Empty clips is a counter for clipping shapes that are empty, for
   // example because they are hidden in a solo. If emptyClips > 0, the
   // drawables should not be drawn. A layer mask's source bracket rides the
   // same counter to suppress the source in the normal pass.
   int emptyClips = 0;
+
+  // Store the length of the pending clip vector, which is our base index.
+  // (We could be recursed from another call to this function, which has put
+  // things into the list, and we want to ignore those).
+  size_t basePendingClipIndex = m_drawDrawableRangePendingClips.size();
+
   // We stack clip operations to avoid calling a save + clip + restore on
   // clipping that don't have any drawables in between. this is a common
   // case with drawables in solos where the drawables are not drawn.
-  // Deliberately a local: this function recurses through drawMasked.
-  std::vector<Drawable*> pendingClipOperations;
   for (auto drawable = first; drawable != stop; drawable = drawable->prev)
   {
     auto prevClips = emptyClips;
@@ -3438,26 +3598,34 @@ void Artboard::drawDrawableRange(
     }
     if (drawable->isClipStart())
     {
-      pendingClipOperations.push_back(drawable);
+      m_drawDrawableRangePendingClips.push_back(drawable);
       continue;
     }
-    else if (pendingClipOperations.size() > 0)
+    else if (m_drawDrawableRangePendingClips.size() > basePendingClipIndex)
     {
       // If there are clip operations pending and the next drawable is
       // a clip end, the clipping operation does not clip anything and
       // both can be skipped.
       if (drawable->isClipEnd())
       {
-        pendingClipOperations.pop_back();
+        m_drawDrawableRangePendingClips.pop_back();
         continue;
       }
       else
       {
-        for (auto& pendingClip : pendingClipOperations)
+        // Iterate the clips in the range starting at the first one added by
+        // this call of drawDrawableRange.
+        for (auto& pendingClip : rive::Span{
+                 m_drawDrawableRangePendingClips,
+                 basePendingClipIndex,
+                 ToEnd})
         {
           pendingClip->draw(renderer);
         }
-        pendingClipOperations.clear();
+
+        // Clear out all of the elements that were added during this run of the
+        // function.
+        m_drawDrawableRangePendingClips.resize(basePendingClipIndex);
       }
     }
     if (drawable->isMaskStart())
@@ -3492,6 +3660,8 @@ void Artboard::drawDrawableRange(
       drawable->draw(renderer);
     }
   }
+
+  assert(m_drawDrawableRangePendingClips.size() == basePendingClipIndex);
 }
 
 #ifdef RIVE_CANVAS
@@ -3550,7 +3720,8 @@ BoundsFidelity Artboard::rangeDrawBounds(
   // excluded, and so is a nested mask's source range -- its markers push the
   // same empty-clip counter -- while a nested mask's own members are
   // included, which is correct because a mask only ever attenuates what is
-  // already there.
+  // already there. Measuring coverage, source markers push nothing, the same
+  // as when the coverage is drawn.
   int emptyClips = 0;
   AABB accumulated = AABB::forExpansion();
   BoundsFidelity worst = BoundsFidelity::exact;
@@ -3666,6 +3837,28 @@ bool Artboard::drawMasked(
     }
     ~MaskedRangeGuard() { artboard.m_drawsMaskedRange = was; }
   } maskedRangeGuard(*this);
+  // Set while the source range is measured and while it is drawn as
+  // coverage, so no source bracket suppresses inside it (see
+  // LayerMaskProxyDrawable::emptyClipCount).
+  //
+  // Cleared for everything else this mask draws, including when it is itself
+  // drawn inside another mask's coverage pass. That happens to a mask nested
+  // in a source that also draws normally: it is drawn on screen too, in the
+  // same frame. Its rasters have to be the same both times, because a frame
+  // replays only the last raster each canvas recorded. So its content always
+  // draws as it would on screen.
+  struct CoverageGuard
+  {
+    Artboard& artboard;
+    bool was;
+    CoverageGuard(Artboard& a, bool value)
+        : artboard(a)
+        , was(a.m_drawsMaskCoverage)
+    {
+      artboard.m_drawsMaskCoverage = value;
+    }
+    ~CoverageGuard() { artboard.m_drawsMaskCoverage = was; }
+  } contentGuard(*this, false);
 
   // canvasContentHost, not deferredCanvasHost: this only needs somewhere to
   // rasterize into. No host means nobody can give us an offscreen frame (a
@@ -3761,6 +3954,7 @@ bool Artboard::drawMasked(
       // Over the source bracket rather than sourceDrawables(), matching
       // what the coverage pass below actually draws -- so a clipping
       // shape nested inside the source is accounted for the same way.
+      CoverageGuard coverageGuard(*this, true);
       sourceFidelity = rangeDrawBounds(
           mask.sourceStart()->prevDrawable(),
           mask.sourceEnd(),
@@ -3975,6 +4169,7 @@ bool Artboard::drawMasked(
         // means the source draws nothing, so the canvas stays empty.
         if (mask.sourceStart() != nullptr)
         {
+          CoverageGuard coverageGuard(*this, true);
           drawDrawableRange(
               r,
               mask.sourceStart()->prevDrawable(),
@@ -4514,11 +4709,13 @@ void buildFocusTreeVisit(
   if (component->is<NestedArtboard>())
   {
     auto* nestedHost = component->as<NestedArtboard>();
-    // Wire the nested state machines to this manager before placing the
-    // scope: setExternalFocusManager rebuilds the nested focus tree at the
-    // manager root, so it must run first. Track whether any was actually
-    // re-wired — a re-wire leaves the tree at the root and requires
-    // re-homing under the scope (forceRebuild); an already-wired tree is
+    // Wire the nested state machines to this manager without building: the
+    // sync below builds the nested tree where it belongs. Building it at the
+    // manager root here too walked every nested subtree twice, and the
+    // sync's teardown unwired the grandchildren, so the next level doubled
+    // again (2^k builds for an artboard under k hosts). Track whether any
+    // was actually re-wired — a re-wire leaves the tree unbuilt and requires
+    // the build under the scope (forceRebuild); an already-wired tree is
     // left in place.
     bool rewired = false;
     for (auto* animation : nestedHost->nestedAnimations())
@@ -4529,17 +4726,15 @@ void buildFocusTreeVisit(
         auto* smi = nsm->stateMachineInstance();
         if (smi != nullptr && smi->focusManager() != focusManager)
         {
-          smi->setExternalFocusManager(focusManager);
+          smi->setExternalFocusManager(focusManager, /*buildTree=*/false);
           rewired = true;
         }
       }
     }
-    // Scope placement must be the final write so it overrides the root
-    // rebuild above. For data-bound hosts this parents the nested focus
-    // tree under the host's persistent structural scope; static hosts
-    // build directly under focusNode. placeScope=true: the build pass is
-    // the ordering authority — the scope is re-appended at the walk's
-    // position.
+    // For data-bound hosts this parents the nested focus tree under the
+    // host's persistent structural scope; static hosts build directly under
+    // focusNode. placeScope=true: the build pass is the ordering authority —
+    // the scope is re-appended at the walk's position.
     nestedHost->syncNestedFocusTree(
         focusNode,
         /*placeScope=*/true,

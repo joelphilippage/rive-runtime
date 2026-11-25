@@ -53,6 +53,7 @@ static void analyze_frame_redundancy(const rive::cmd::RenderCommandBuffer& cmd)
       case RenderCmd::paintJoin:
       case RenderCmd::paintCap:
       case RenderCmd::paintStrokePosition:
+      case RenderCmd::paintInkbleed:
       case RenderCmd::paintBlendMode:
         paintSets[r.read<PaintU8POD>().paint]++;
         break;
@@ -143,6 +144,9 @@ static void analyze_frame_redundancy(const rive::cmd::RenderCommandBuffer& cmd)
         break;
       case RenderCmd::decodeImage:
         r.read<DecodeImagePOD>();
+        break;
+      case RenderCmd::makeImageFromPixels:
+        r.read<MakeImageFromPixelsPOD>();
         break;
       case RenderCmd::makeBuffer:
         r.read<MakeBufferPOD>();
@@ -277,6 +281,7 @@ static void diagnose_replay_coverage(
       case RenderCmd::paintJoin:
       case RenderCmd::paintCap:
       case RenderCmd::paintStrokePosition:
+      case RenderCmd::paintInkbleed:
       case RenderCmd::paintBlendMode:
         r.read<PaintU8POD>();
         break;
@@ -326,6 +331,9 @@ static void diagnose_replay_coverage(
         break;
       case RenderCmd::decodeImage:
         r.read<DecodeImagePOD>();
+        break;
+      case RenderCmd::makeImageFromPixels:
+        r.read<MakeImageFromPixelsPOD>();
         break;
       case RenderCmd::makeBuffer:
         r.read<MakeBufferPOD>();

@@ -1,4 +1,6 @@
-#if defined(WITH_RIVE_SCRIPTNET) && (defined(__APPLE__) || defined(_WIN32))
+#if defined(WITH_RIVE_SCRIPTNET) &&                                            \
+    (defined(__APPLE__) || defined(_WIN32) ||                                  \
+     defined(WITH_RIVE_SCRIPTNET_CURL) || defined(SCRIPTNET_TESTS_HOST_ART))
 
 #include "catch.hpp"
 #include "rive/scriptnet/net.hpp"
@@ -32,10 +34,11 @@
 #include <vector>
 
 // Drives the real platform provider (NSURLSession on Apple, WinHTTP on
-// Windows) against a server on 127.0.0.1. The policy refuses http: and IP
-// hosts, so requests go through fetch() with a policy-valid https URL and a
-// wrapper provider rewrites them to the loopback server before handing them
-// to the platform provider.
+// Windows, curl where a host links ours, HttpURLConnection on Android from
+// scriptnet_android_tests, which hosts the Java VM) against a server on
+// 127.0.0.1. The policy refuses http: and IP hosts, so requests go through
+// fetch() with a policy-valid https URL and a wrapper provider rewrites them to
+// the loopback server before handing them to the platform provider.
 
 using namespace rive;
 
@@ -96,14 +99,33 @@ void setReceiveTimeout(Socket socket, int seconds)
 void startSockets() {}
 #endif
 
+// The client may already have given up; don't die of SIGPIPE, on systems
+// with the socket option or with the send flag.
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
 struct CannedResponse
 {
   std::string text;
   int delayMs = 0;
+  // Sent after text on the same connection, once the test sets tailGate.
+  std::string tail;
+  std::atomic<bool>* tailGate = nullptr;
+  // When set, text goes out this many bytes at a time with a pause between,
+  // as a network would bring it, not all at once.
+  size_t paceBytes = 0;
+  // The connection stays open for the next response, unless the client
+  // closes it first.
+  bool keepAlive = false;
+  // Once sent, the server waits for the client to close the connection.
+  bool untilClosed = false;
 };
 
-// Serves one canned response per connection, in order, and records each raw
-// request.
+// Serves the canned responses in order, one per connection unless one keeps
+// it open, and records each raw request.
 class LoopbackServer
 {
 public:
@@ -137,6 +159,12 @@ public:
 
   uint16_t port() const { return m_port; }
 
+  // Bytes of the responses' text handed to the sockets so far.
+  size_t sent() const { return m_sent; }
+
+  // Whether the client closed a connection an untilClosed response held.
+  bool closedByClient() const { return m_closedByClient; }
+
   std::vector<std::string> requests()
   {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -146,29 +174,109 @@ public:
 private:
   void serve()
   {
+    Socket connection = kInvalidSocket;
     for (const CannedResponse& canned : m_responses)
     {
-      Socket connection = acceptWithTimeout();
+      std::string request;
+      if (connection != kInvalidSocket)
+      {
+        request = readRequest(connection);
+        if (request.empty())
+        {
+          // The client let the kept connection go.
+          closeSocket(connection);
+          connection = kInvalidSocket;
+        }
+      }
       if (connection == kInvalidSocket)
       {
-        return;
-      }
+        connection = acceptWithTimeout();
+        if (connection == kInvalidSocket)
+        {
+          return;
+        }
 #ifdef SO_NOSIGPIPE
-      int yes = 1;
-      // The client may already have given up; don't die of SIGPIPE.
-      setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+        int yes = 1;
+        setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
-      std::string request = readRequest(connection);
+        request = readRequest(connection);
+      }
       {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_requests.push_back(request);
       }
-      for (int waited = 0; waited < canned.delayMs && !m_stopping; waited += 10)
+      wait(canned.delayMs);
+      sendText(connection, canned);
+      if (!canned.tail.empty())
       {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        while (!*canned.tailGate && !m_stopping)
+        {
+          wait(10);
+        }
+        send(
+            connection,
+            canned.tail.data(),
+            (int)canned.tail.size(),
+            kSendFlags);
       }
-      send(connection, canned.text.data(), (int)canned.text.size(), 0);
+      if (canned.untilClosed)
+      {
+        waitForClose(connection);
+      }
+      if (!canned.keepAlive)
+      {
+        closeSocket(connection);
+        connection = kInvalidSocket;
+      }
+    }
+    if (connection != kInvalidSocket)
+    {
       closeSocket(connection);
+    }
+  }
+
+  // An end of stream or a reset both read as the client having gone.
+  void waitForClose(Socket connection)
+  {
+    char byte;
+    while (!m_stopping)
+    {
+      if (readable(connection, 50) && recv(connection, &byte, 1, 0) <= 0)
+      {
+        m_closedByClient = true;
+        return;
+      }
+    }
+  }
+
+  // Blocks while the client reads no more and the sockets are full.
+  void sendText(Socket connection, const CannedResponse& canned)
+  {
+    const std::string& text = canned.text;
+    size_t step = canned.paceBytes > 0 ? canned.paceBytes : text.size();
+    for (size_t at = 0; at < text.size() && !m_stopping;)
+    {
+      size_t count = std::min(step, text.size() - at);
+      // A send can take less than it was given.
+      auto sent = send(connection, text.data() + at, (int)count, kSendFlags);
+      if (sent <= 0)
+      {
+        return;
+      }
+      at += (size_t)sent;
+      m_sent += (size_t)sent;
+      if (canned.paceBytes > 0)
+      {
+        wait(1);
+      }
+    }
+  }
+
+  void wait(int ms)
+  {
+    for (int waited = 0; waited < ms && !m_stopping; waited += 10)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
   }
 
@@ -227,12 +335,14 @@ private:
   Socket m_listener = kInvalidSocket;
   uint16_t m_port = 0;
   std::atomic<bool> m_stopping{false};
+  std::atomic<size_t> m_sent{0};
+  std::atomic<bool> m_closedByClient{false};
   std::mutex m_mutex;
   std::vector<std::string> m_requests;
   std::thread m_thread;
 };
 
-// Rewrites https://<any host>/<path> to the loopback server and forwards to
+// Rewrites <any scheme and host>/<path> to the loopback server and forwards to
 // the real platform provider.
 class LoopbackProvider : public scriptnet::Provider
 {
@@ -253,6 +363,7 @@ public:
   }
 
   void abort(scriptnet::RequestId id) override { m_inner->abort(id); }
+  void resume(scriptnet::RequestId id) override { m_inner->resume(id); }
 
 private:
   rcp<scriptnet::Provider> m_inner;
@@ -327,6 +438,47 @@ std::string lowered(std::string value)
 {
   std::transform(value.begin(), value.end(), value.begin(), ::tolower);
   return value;
+}
+
+// A listener that reads the body as it arrives.
+class StreamingListener : public RecordingListener
+{
+public:
+  bool streams() const override { return true; }
+};
+
+// Polls until `done` holds, asking it once a turn, or 30 s pass.
+template <typename Done> bool pollUntil(Done done)
+{
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  for (;;)
+  {
+    if (done())
+    {
+      return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    scriptnet::poll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+// Reads what is left of `id`'s body onto `read`; how it ended.
+scriptnet::BodyState readRest(scriptnet::RequestId id, std::string& read)
+{
+  scriptnet::BodyState state = scriptnet::BodyState::Pending;
+  pollUntil([&] {
+    std::vector<uint8_t> bytes;
+    scriptnet::NetError error;
+    state = scriptnet::readBody(id, &bytes, &error);
+    read.append(bytes.begin(), bytes.end());
+    return state == scriptnet::BodyState::End ||
+           state == scriptnet::BodyState::Failed;
+  });
+  return state;
 }
 } // namespace
 
@@ -564,11 +716,14 @@ TEST_CASE(
   CHECK(listener->response.status == 304);
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(WITH_RIVE_SCRIPTNET_CURL)
+// The transports that read header bytes, follow redirects and check addresses
+// themselves.
+
 // WinHTTP decodes header bytes with the system's ANSI code page; the
 // transport turns them back into the bytes the server sent.
 TEST_CASE(
-    "the Windows provider hands header bytes through untouched",
+    "the platform provider hands header bytes through untouched",
     "[scriptnet][platform]")
 {
   LoopbackServer server({{std::string("HTTP/1.1 200 OK\r\n"
@@ -591,7 +746,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "the Windows provider percent-encodes a raw UTF-8 Location before the "
+    "the platform provider percent-encodes a raw UTF-8 Location before the "
     "policy sees it",
     "[scriptnet][platform]")
 {
@@ -612,11 +767,9 @@ TEST_CASE(
       "a redirect was refused: Rive's own hosts are not reachable from "
       "scripts");
 }
-#endif
 
-#ifdef _WIN32
 TEST_CASE(
-    "the Windows provider refuses a host that resolves to a local address "
+    "the platform provider refuses a host that resolves to a local address "
     "before sending",
     "[scriptnet][platform]")
 {
@@ -641,6 +794,313 @@ TEST_CASE(
     CHECK(request.empty());
   }
 }
+
+namespace
+{
+// A 200 with `body`, on a connection kept open for the next when asked.
+CannedResponse answer(const std::string& body, bool keepAlive = false)
+{
+  CannedResponse canned;
+  canned.text = "HTTP/1.1 200 OK\r\nContent-Length: " +
+                std::to_string(body.size()) +
+                (keepAlive ? "" : "\r\nConnection: close") + "\r\n\r\n" + body;
+  canned.keepAlive = keepAlive;
+  return canned;
+}
+
+void signAnything(
+    const std::string&,
+    scriptnet::CloudEndpoint::HelloSigned done)
+{
+  done(true, "{}", "SIG");
+}
+
+// The host's rive-cloud endpoint on loopback, with the address check on, for
+// one test. The server answers its challenge, its hello and then the request.
+struct LocalEngine
+{
+  LocalEngine()
+  {
+    // As outside tests, where the endpoint's is the one local address.
+    scriptnet::setLimits(scriptnet::NetLimits());
+    scriptnet::CloudEndpoint endpoint;
+    endpoint.baseUrl = "http://127.0.0.1";
+    endpoint.namespaceId = "ns_test";
+    endpoint.signHello = signAnything;
+    scriptnet::setCloudEndpoint(std::move(endpoint));
+  }
+  ~LocalEngine() { scriptnet::setCloudEndpoint(scriptnet::CloudEndpoint()); }
+
+  static std::vector<CannedResponse> answers(bool keepAlive)
+  {
+    return {
+        answer("{\"challenge\":\"v1.abc\",\"expires_in\":60}", keepAlive),
+        answer("{\"token\":\"tok.A_1\",\"player_id\":\"p_one\"}", keepAlive),
+        answer("{\"value\":1}", keepAlive)};
+  }
+
+  rcp<RecordingListener> fetch()
+  {
+    scriptnet::HttpRequest request;
+    request.url = "rive-cloud:/v1/app/data/a";
+    return fetchAndWait(std::move(request));
+  }
+};
+} // namespace
+
+TEST_CASE(
+    "the platform provider lets the host's rive-cloud endpoint be local",
+    "[scriptnet][platform]")
+{
+  LoopbackServer server(LocalEngine::answers(false));
+  LoopbackNetwork network(server.port());
+  LocalEngine engine;
+
+  auto listener = engine.fetch();
+  REQUIRE(listener->done);
+  REQUIRE(listener->ok);
+  CHECK(
+      std::string(
+          listener->response.body.begin(),
+          listener->response.body.end()) == "{\"value\":1}");
+  CHECK(server.requests().size() == 3);
+}
+
+TEST_CASE(
+    "the platform provider checks a script's request on a connection the "
+    "host's endpoint left open",
+    "[scriptnet][platform]")
+{
+  // All kept alive, so a transport that pools connections could carry the
+  // script's request over the endpoint's.
+  std::vector<CannedResponse> answers = LocalEngine::answers(true);
+  answers.push_back(answer("{}", true));
+  LoopbackServer server(answers);
+  LoopbackNetwork network(server.port());
+  LocalEngine engine;
+  REQUIRE(engine.fetch()->ok);
+
+  auto listener = fetchAndWait(get("/intranet"));
+  REQUIRE(listener->done);
+  CHECK_FALSE(listener->ok);
+  CHECK(listener->error.code == scriptnet::NetErrorCode::Policy);
+  CHECK(listener->error.message == "the host resolves to a loopback address");
+  // A connection refused before any request on it may record an empty one.
+  size_t sent = 0;
+  for (const std::string& request : server.requests())
+  {
+    sent += request.empty() ? 0 : 1;
+  }
+  CHECK(sent == 3);
+}
 #endif
 
-#endif // WITH_RIVE_SCRIPTNET && (__APPLE__ || _WIN32)
+TEST_CASE(
+    "the platform provider feeds a listener that reads the body as it arrives",
+    "[scriptnet][platform]")
+{
+  LoopbackServer server({{"HTTP/1.1 200 OK\r\n"
+                          "Content-Length: 5\r\n"
+                          "Connection: close\r\n\r\nhello"}});
+  LoopbackNetwork network(server.port());
+  auto listener = make_rcp<StreamingListener>();
+  scriptnet::RequestId id = scriptnet::fetch(
+      LoopbackNetwork::kOwner,
+      get("/stream"),
+      listener);
+  REQUIRE(pollUntil([&] { return listener->done; }));
+  REQUIRE(listener->ok);
+  CHECK(listener->response.status == 200);
+  CHECK(listener->response.body.empty());
+  std::string body;
+  CHECK(readRest(id, body) == scriptnet::BodyState::End);
+  CHECK(body == "hello");
+}
+
+TEST_CASE(
+    "the platform provider times a body it hands over whole",
+    "[scriptnet][platform]")
+{
+  // The headers and part of the body arrive; the rest never does.
+  std::atomic<bool> sendRest{false};
+  CannedResponse stalled;
+  stalled.text = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+                 "Content-Type: application/octet-stream\r\n"
+                 "Connection: close\r\n\r\nfirst";
+  stalled.tail = "later";
+  stalled.tailGate = &sendRest;
+  LoopbackServer server({stalled});
+  LoopbackNetwork network(server.port());
+
+  scriptnet::HttpRequest request = get("/stalled");
+  request.timeoutMs = 300;
+  auto started = std::chrono::steady_clock::now();
+  auto listener = fetchAndWait(std::move(request));
+  auto elapsed = std::chrono::steady_clock::now() - started;
+  sendRest = true;
+
+  REQUIRE(listener->done);
+  CHECK_FALSE(listener->ok);
+  CHECK(listener->error.code == scriptnet::NetErrorCode::Timeout);
+  // By the transport's own clock, not the watchdog that trails it by 5 s.
+  CHECK(elapsed < std::chrono::milliseconds(4000));
+}
+
+namespace
+{
+// Reads `id`'s body until it has as much as `text`, ends or fails; what it
+// read.
+std::string readUntil(scriptnet::RequestId id, const std::string& text)
+{
+  std::string read;
+  pollUntil([&] {
+    std::vector<uint8_t> bytes;
+    scriptnet::NetError error;
+    scriptnet::BodyState state = scriptnet::readBody(id, &bytes, &error);
+    read.append(bytes.begin(), bytes.end());
+    return read.size() >= text.size() || state == scriptnet::BodyState::End ||
+           state == scriptnet::BodyState::Failed;
+  });
+  return read;
+}
+} // namespace
+
+TEST_CASE(
+    "the platform provider gives a response ahead of a body still arriving",
+    "[scriptnet][platform]")
+{
+  std::atomic<bool> sendRest{false};
+  CannedResponse slow;
+  slow.text = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+              "Content-Type: application/octet-stream\r\n"
+              "Connection: close\r\n\r\nfirst";
+  slow.tail = "later";
+  slow.tailGate = &sendRest;
+  LoopbackServer server({slow});
+  LoopbackNetwork network(server.port());
+  auto listener = make_rcp<StreamingListener>();
+  scriptnet::RequestId id = scriptnet::fetch(
+      LoopbackNetwork::kOwner,
+      get("/slow"),
+      listener);
+  // Both arrive while the server still holds the rest back.
+  REQUIRE(pollUntil([&] { return listener->done; }));
+  REQUIRE(listener->ok);
+  std::string body = readUntil(id, "first");
+  CHECK(body == "first");
+  sendRest = true;
+  CHECK(readRest(id, body) == scriptnet::BodyState::End);
+  CHECK(body == "firstlater");
+}
+
+TEST_CASE(
+    "the platform provider's timeout does not cover a body read as it arrives",
+    "[scriptnet][platform]")
+{
+  std::atomic<bool> sendRest{false};
+  CannedResponse slow;
+  slow.text = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+              "Content-Type: application/octet-stream\r\n"
+              "Connection: close\r\n\r\nfirst";
+  slow.tail = "later";
+  slow.tailGate = &sendRest;
+  LoopbackServer server({slow});
+  LoopbackNetwork network(server.port());
+  auto listener = make_rcp<StreamingListener>();
+  scriptnet::HttpRequest request = get("/slow");
+  request.timeoutMs = 2000;
+  scriptnet::RequestId id = scriptnet::fetch(
+      LoopbackNetwork::kOwner,
+      std::move(request),
+      listener);
+  REQUIRE(pollUntil([&] { return listener->done; }));
+  REQUIRE(listener->ok);
+  std::string body = readUntil(id, "first");
+  // The rest is sent well after the timeout, and still arrives.
+  std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+  sendRest = true;
+  CHECK(readRest(id, body) == scriptnet::BodyState::End);
+  CHECK(body == "firstlater");
+}
+
+TEST_CASE(
+    "the platform provider stops reading a body nobody takes",
+    "[scriptnet][platform]")
+{
+  // More than the session and the sockets hold between them, in a pattern
+  // that shows bytes out of order.
+  CannedResponse big;
+  std::string body(64 << 20, '\0');
+  for (size_t i = 0; i < body.size(); i++)
+  {
+    body[i] = (char)(i % 251);
+  }
+  big.text = "HTTP/1.1 200 OK\r\nContent-Length: " +
+             std::to_string(body.size()) +
+             "\r\nContent-Type: application/octet-stream"
+             "\r\nConnection: close\r\n\r\n" +
+             body;
+  big.paceBytes = 256 << 10;
+  LoopbackServer server({big});
+  LoopbackNetwork network(server.port());
+  // 64 bytes of budget across 8 requests: 8 unread bytes stop a body.
+  scriptnet::NetLimits limits = scriptnet::limits();
+  limits.maxUndeliveredBytesPerOwner = 64;
+  scriptnet::setLimits(limits);
+  auto listener = make_rcp<StreamingListener>();
+  scriptnet::RequestId id = scriptnet::fetch(
+      LoopbackNetwork::kOwner,
+      get("/big"),
+      listener);
+  REQUIRE(pollUntil([&] { return listener->done; }));
+  // Left alone, the server ends up unable to send: wait for it to stand
+  // still for a while.
+  size_t sent = 0;
+  auto stoodSince = std::chrono::steady_clock::now();
+  pollUntil([&] {
+    auto now = std::chrono::steady_clock::now();
+    if (server.sent() != sent)
+    {
+      sent = server.sent();
+      stoodSince = now;
+    }
+    return now - stoodSince > std::chrono::milliseconds(500);
+  });
+  CHECK(sent < big.text.size());
+  // Reading starts it again, through to the end, with room to move.
+  limits.maxUndeliveredBytesPerOwner = scriptnet::NetLimits()
+                                           .maxUndeliveredBytesPerOwner;
+  scriptnet::setLimits(limits);
+  std::string read;
+  CHECK(readRest(id, read) == scriptnet::BodyState::End);
+  // Parenthesized so a failure does not print both.
+  CHECK((read == body));
+}
+
+TEST_CASE(
+    "the platform provider drops the connection of a request it is told to "
+    "abort",
+    "[scriptnet][platform]")
+{
+  // The head and part of the body arrive, and the transport is left waiting
+  // for the rest, which only its giving up ends.
+  CannedResponse held;
+  held.text = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+              "Content-Type: application/octet-stream\r\n"
+              "Connection: close\r\n\r\nfirst";
+  held.untilClosed = true;
+  LoopbackServer server({held});
+  LoopbackNetwork network(server.port());
+  auto listener = make_rcp<StreamingListener>();
+  scriptnet::RequestId id = scriptnet::fetch(
+      LoopbackNetwork::kOwner,
+      get("/held"),
+      listener);
+  REQUIRE(pollUntil([&] { return listener->done; }));
+  REQUIRE(listener->ok);
+  CHECK(readUntil(id, "first") == "first");
+  scriptnet::cancel(id);
+  CHECK(pollUntil([&] { return server.closedByClient(); }));
+}
+
+#endif // WITH_RIVE_SCRIPTNET && (__APPLE__ || _WIN32 || curl || ART host)

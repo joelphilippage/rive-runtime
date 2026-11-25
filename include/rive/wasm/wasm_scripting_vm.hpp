@@ -22,7 +22,6 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace rive
@@ -56,7 +55,8 @@ struct PathEffectPaintWire;
 namespace scriptnet
 {
 struct HttpResponse;
-}
+struct NetError;
+} // namespace scriptnet
 
 /// A debugger's view of a module baked with rasc's line probes. Everything
 /// arrives on the module's thread: the probes from inside the module, the
@@ -82,10 +82,11 @@ public:
 };
 
 #ifdef WITH_RIVE_TOOLS
-/// The objects behind a path effect's node handles for a host whose shapes
-/// are not runtime TransformComponents, like the editor's Dart stage. Ids
-/// are the source's own, 0 is none; they and every node they back hold for
-/// the one update that lent the shape.
+/// The objects behind node handles for a host whose shapes are not runtime
+/// TransformComponents, like the editor's Dart stage. Ids are the source's
+/// own, 0 is none. A path effect's source holds for the one update that lent
+/// the shape; a scripted object's (ScriptedObject::stageNodes) for as long as
+/// the object.
 class WasmNodeSource
 {
 public:
@@ -104,6 +105,22 @@ public:
   virtual uint32_t parent(uint32_t node) = 0;
   /// The children that are nodes, in order.
   virtual void children(uint32_t node, std::vector<uint32_t>& out) = 0;
+  /// The node a NodeRef id names right now, 0 for none: its target can be
+  /// deleted or stop being one it accepts after the id was handed out.
+  virtual uint32_t resolveRef(uint32_t ref) { return ref; }
+  /// The name a runtime would read, empty when it was not exported.
+  virtual void name(uint32_t node, std::string& out) = 0;
+  /// The node of that exported name in the node's artboard, 0 when none.
+  virtual uint32_t find(uint32_t node, const std::string& name) = 0;
+  /// width, height, minX, minY, maxX, maxY of the node's artboard.
+  virtual void artboardMetrics(uint32_t node, float out[6]) = 0;
+  /// minX, minY, maxX, maxY of the node's own box in its local space (a
+  /// runtime's localBounds), zero for a node with no size of its own. A
+  /// source that can't measure its nodes answers zero for all of them.
+  virtual void bounds(uint32_t node, float out[4])
+  {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+  }
 };
 #endif
 
@@ -201,6 +218,13 @@ public:
   /// minted them returns.
   std::vector<uint32_t>& scopedNodes() { return m_scopedNodes; }
   Factory* factory() const { return m_factory; }
+#ifdef WITH_RIVE_TOOLS
+  /// Where a host whose scripted objects are no artboard components (the
+  /// editor's stage) reads the nodes NodeRef inputs name; the ids it pushes
+  /// are this source's, and it checks their types before it pushes them.
+  void nodeRefSource(WasmNodeSource* source) { m_nodeRefSource = source; }
+  WasmNodeSource* nodeRefSource() const { return m_nodeRefSource; }
+#endif
 
   /// Brackets one call into the module. Calls nest, so the exit reclaims
   /// only the render passes and canvas frames this call left open. The
@@ -222,6 +246,9 @@ public:
     bool m_deadlineArmed = false;
     uint32_t m_outerRegionId = 0;
     SharedRegion* m_outerRegion = nullptr;
+    // The borrowed nodes the host minted before the outermost call, which
+    // the host releases itself.
+    size_t m_scopedNodesBefore = 0;
   };
 
   /// The deadline of this VM's current budgeted call, polled by the
@@ -276,6 +303,10 @@ public:
   /// on a stock vm module.
   bool registerBytecode(const std::string& name, Span<const uint8_t> bytecode);
 
+  /// The scripted object whose hook is running, null outside one and in a
+  /// value listener. A sound the script starts belongs to its artboard.
+  ScriptedObject* caller() const { return m_caller; }
+
   /// Delivers a watched value change to the module's listener registry.
   void notifyDataValueChanged(uint32_t token);
 
@@ -319,6 +350,16 @@ public:
   /// its "<code>: <message>" rejection.
   void resolveFetch(uint32_t token, scriptnet::HttpResponse&& response);
   void rejectFetch(uint32_t token, uint32_t code, const std::string& message);
+  /// A streamed response body, named by its fetch's token: rive_net_v1's
+  /// body ops, which bindings.py describes.
+  uint32_t readFetchBody(uint32_t token);
+  uint32_t takeFetchBody(uint32_t token, uint8_t* out, uint32_t capacity);
+  uint32_t blobFetchBody(uint32_t token);
+  void unwaitFetchBody(uint32_t token);
+  void cancelFetchBody(uint32_t token);
+  /// scriptnet listener callback: more of a streamed body arrived, or it
+  /// ended or failed.
+  void fetchBodyChanged(uint32_t token);
   /// Delivers the decode and fetch outcomes that landed while a module
   /// call was running; a no-op while one still is.
   void deliverHeldOutcomes();
@@ -469,7 +510,7 @@ public:
   /// Every invocation kind crosses; the host-entangled pointers (focus
   /// group, reported Event, view model source, semantic group) are dropped
   /// because no script surface reads them.
-  void callListenerPerform(
+  HitResult callListenerPerform(
       ScriptedObject* object,
       int selfRef,
       const ListenerInvocation& invocation) override;
@@ -527,11 +568,26 @@ public:
       override;
   bool callLayoutMeasure(ScriptedObject* object, int selfRef, Vec2D* outSize)
       override;
-  void setInputBoolean(int selfRef, const char* name, bool value) override;
-  void setInputNumber(int selfRef, const char* name, float value) override;
-  void setInputUnsigned(int selfRef, const char* name, uint32_t value) override;
-  void setInputString(int selfRef, const char* name, const char* value)
-      override;
+  void setInputBoolean(
+      int selfRef,
+      const char* name,
+      ScriptedObject* object,
+      bool value) override;
+  void setInputNumber(
+      int selfRef,
+      const char* name,
+      ScriptedObject* object,
+      float value) override;
+  void setInputUnsigned(
+      int selfRef,
+      const char* name,
+      ScriptedObject* object,
+      uint32_t value) override;
+  void setInputString(
+      int selfRef,
+      const char* name,
+      ScriptedObject* object,
+      const char* value) override;
   /// self[name] becomes a module Artboard userdata over a host-owned
   /// instance handle, mirroring the Luau lane's ScriptedArtboard.
   void setInputArtboard(
@@ -542,7 +598,15 @@ public:
   void setInputViewModel(
       int selfRef,
       const char* name,
+      ScriptedObject* object,
       ViewModelInstanceValue* value) override;
+  /// The module's NodeRef gets the object's handle with the id, to ask for
+  /// the node by on each read.
+  void setInputNodeRef(
+      int selfRef,
+      const char* name,
+      ScriptedObject* object,
+      uint32_t id) override;
 
   /// Result sinks the module's rive_path_v1.effect_result and
   /// rive_data_v1.convert_result imports write through; non-null only
@@ -564,9 +628,6 @@ public:
   void isPlaying(bool value) { m_isPlaying = value; }
   bool isPlaying() const { return m_isPlaying; }
 #endif
-
-  /// Shaders this VM already told its author about.
-  std::unordered_set<std::string>& noticedShaders() { return m_noticedShaders; }
 
   const std::string& lastError() const { return m_lastError; }
 
@@ -821,7 +882,6 @@ protected:
   // Out of line so subclass TUs need no complete member types.
   WasmScriptingVM();
   std::string m_lastError;
-  std::unordered_set<std::string> m_noticedShaders;
   // Full text of the last raiseModuleError; see fullTrapMessage().
   std::string m_moduleErrorDetail;
   Factory* m_factory = nullptr;
@@ -929,6 +989,9 @@ private:
   TestBlobLookup m_testBlobs;
   HandleTable m_handles;
   std::vector<uint32_t> m_scopedNodes;
+#ifdef WITH_RIVE_TOOLS
+  WasmNodeSource* m_nodeRefSource = nullptr;
+#endif
   /// Canvas frames begun and not ended, as handles with a monotonic token
   /// so a script call's exit reclaims only the frames it began.
   struct OpenCanvasFrame
@@ -944,6 +1007,26 @@ private:
   /// Object handles minted for the init scoped context, released once init
   /// completes or the context ref is released.
   std::unordered_map<int, uint32_t> m_contextObjects;
+  ScriptedObject* m_caller = nullptr;
+  /// Makes object the caller for one hook, then restores the one before it,
+  /// so a hook that runs another script's hook gets its own caller back.
+  class CallerScope
+  {
+  public:
+    CallerScope(WasmScriptingVM* vm, ScriptedObject* object)
+        : m_vm(vm)
+        , m_previous(vm->m_caller)
+    {
+      vm->m_caller = object;
+    }
+    ~CallerScope() { m_vm->m_caller = m_previous; }
+    CallerScope(const CallerScope&) = delete;
+    CallerScope& operator=(const CallerScope&) = delete;
+
+  private:
+    WasmScriptingVM* m_vm;
+    ScriptedObject* m_previous;
+  };
   /// In-flight decodes by module token, for cancellation; completed or
   /// cancelled entries erase themselves.
 #ifdef __EMSCRIPTEN__
@@ -978,6 +1061,34 @@ private:
   /// cancel everything it started.
   std::unordered_map<uint32_t, uint32_t> m_pendingFetches;
   uint64_t m_netOwnerId = 0;
+  /// A streamed body the module has yet to read to its end.
+  struct FetchBody
+  {
+    /// Its scriptnet request id.
+    uint32_t request = 0;
+    /// Bytes body_read announced, held for body_take.
+    std::vector<uint8_t> chunk;
+    /// body_blob asked for the whole body: what has arrived of it.
+    bool gathers = false;
+    std::vector<std::vector<uint8_t>> gathered;
+    size_t gatheredBytes = 0;
+    /// The module waits to hear of it through host_fetch_body.
+    bool awaited = false;
+    /// Why it failed, kept until a wait hears it.
+    std::string failure;
+  };
+  std::unordered_map<uint32_t, FetchBody> m_fetchBodies;
+  /// The gathered body as a blob id once whole, else 0, having told the
+  /// module why when it failed.
+  uint32_t gatherFetchBody(uint32_t token);
+  void failFetchBody(uint32_t token, const scriptnet::NetError& error);
+  void failFetchBody(uint32_t token, std::string message);
+  /// Calls host_fetch_body with a NetWire::BodyEvent.
+  void deliverFetchBody(
+      uint32_t token,
+      uint32_t event,
+      uint32_t value,
+      const std::string& message);
   void deliverFetchFailure(
       uint32_t token,
       uint32_t code,
@@ -1067,6 +1178,9 @@ private:
   /// Module exports __riveFuelCheck: it traps itself once a call overruns.
   bool m_fuelBudget = false;
   bool m_fuelShift = false;
+  /// Module exports __riveFetchStreamBody: it reads a fetched body as it
+  /// arrives.
+  bool m_fetchStreamBody = false;
   /// Module exports __riveFetchBlobBody: a fetched body crosses as a blob.
   bool m_fetchBlobBody = false;
   /// Set once the watchdog interrupts a call or the collector traps; the
@@ -1105,6 +1219,14 @@ private:
   uint32_t frameMajors();
   uint8_t m_handleCollects = 0;
   uint32_t m_handleCollectMajors = 0;
+  uint32_t m_handleFirstLive = 0;
+  /// The count a rise past the warn count started its window at; 0 when
+  /// none is being watched.
+  uint32_t m_handleWindowLive = 0;
+  uint32_t m_handleWindowFrames = 0;
+  uint8_t m_handleRisingWindows = 0;
+  bool m_handleWindowCollected = false;
+  uint32_t m_handleBaselineKinds[(size_t)HandleTable::Tag::count] = {};
   bool m_frameMajorsProbe = false;
   RawPath* m_pathEffectOut = nullptr;
   ScriptDataResult* m_convertResultOut = nullptr;

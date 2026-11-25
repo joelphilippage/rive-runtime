@@ -26,6 +26,7 @@ enum class RenderCmd : uint8_t
   makeRadialGradient,     // RadialGradientPOD (+ colors[]+stops[] blob)
   makeAngularGradient,    // AngualrGradientPOD (+ colors[]+stops[] blob)
   decodeImage,            // DecodeImagePOD (+ encoded-bytes blob)
+  makeImageFromPixels,    // MakeImageFromPixelsPOD (+ premultiplied RGBA8 blob)
   makeBuffer,             // MakeBufferPOD
   bufferData,             // BufferDataPOD (+ data blob), a map()/unmap() write
   makeImageMeshInstances, // MakeImageMeshInstancesPOD
@@ -51,6 +52,7 @@ enum class RenderCmd : uint8_t
   paintCap,              // PaintU8POD
   paintStrokePosition,   // PaintU8POD
   paintFeather,          // PaintFloatPOD
+  paintInkbleed,         // PaintU8POD
   paintAdditiveness,     // PaintFloatPOD
   paintBlendMode,        // PaintU8POD
   paintShader,           // PaintShaderPOD
@@ -298,6 +300,18 @@ static_assert(
     sizeof(DecodeImagePOD) == 8 * sizeof(uint32_t),
     "wire POD must be pointer-free and padding-free");
 
+struct MakeImageFromPixelsPOD
+{
+  RenderHandle id;
+  uint32_t generation;
+  uint64_t blobOffset;
+  uint32_t width;
+  uint32_t height;
+};
+static_assert(
+    sizeof(MakeImageFromPixelsPOD) == 6 * sizeof(uint32_t),
+    "wire POD must be pointer-free and padding-free");
+
 struct MakeBufferPOD
 {
   RenderHandle id;
@@ -401,6 +415,7 @@ struct ComposeLayerMaskPOD
   X(makeRadialGradient, RadialGradientPOD)                                     \
   X(makeAngularGradient, AngularGradientPOD)                                   \
   X(decodeImage, DecodeImagePOD)                                               \
+  X(makeImageFromPixels, MakeImageFromPixelsPOD)                               \
   X(makeBuffer, MakeBufferPOD)                                                 \
   X(bufferData, BufferDataPOD)                                                 \
   X(makeImageMeshInstances, MakeImageMeshInstancesPOD)                         \
@@ -417,6 +432,7 @@ struct ComposeLayerMaskPOD
   X(paintCap, PaintU8POD)                                                      \
   X(paintStrokePosition, PaintU8POD)                                           \
   X(paintFeather, PaintFloatPOD)                                               \
+  X(paintInkbleed, PaintU8POD)                                                 \
   X(paintAdditiveness, PaintFloatPOD)                                          \
   X(paintBlendMode, PaintU8POD)                                                \
   X(paintShader, PaintShaderPOD)                                               \

@@ -17,6 +17,19 @@ INLINE bool isStroke()
   return false;
 }
 
+// Defined as a function because Naga doesn't accept any operation on a
+// specialization constant, including "!@DS_POLAR_STROKE".
+INLINE bool isContourClosed(uint contourFlags)
+{
+  // Fills and hairlines are always closed, and strokes encode whether they are
+  // closed in their flags.
+#ifdef @DS_POLAR_STROKE
+  if (@DS_POLAR_STROKE)
+    return (contourFlags & CONTOUR_FLAG_CLOSED) != 0u;
+#endif
+  return true;
+}
+
 #ifdef @VERTEX
 ATTR_BLOCK_BEGIN(Attrs)
 // No attributes: everything comes from the vertex index.
@@ -149,219 +162,145 @@ VERTEX_MAIN(@drawVertexMain, Attrs, attrs, _vertexIdx, _instanceIdx)
             : int(MIDPOINT_FAN_PATCH_SEGMENT_SPAN);
   }
 
-  // Fetch a vertex that definitely belongs to the contour we're drawing.
-  int vertexIDOnContour = min(patchSpokeIdx, patchTessVertexStride - 1);
-  int tessVertexIdx = patchIdx * patchTessVertexStride + vertexIDOnContour;
+  // Fetch our tessellation spoke.
+  // NOTE: In the case of the contour-closing spoke, this will be the wrong
+  // data. It gets patched shortly after.
+  int tessSpokeIdx = patchIdx * patchTessVertexStride + patchSpokeIdx;
   uint4 tessVertexData = TEXEL_FETCH(
       @tessVertexTexture,
-      tess_texel_coord(tessVertexIdx));
+      tess_texel_coord(tessSpokeIdx));
   uint contourIDWithFlags = tessVertexData.w;
+  uint contourID = contourIDWithFlags & CONTOUR_ID_MASK;
+  bool isContourClosingSpoke = false;
 
-  // Fetch and unpack the contour referenced by the tessellation vertex.
+  // The contour-closing spoke reaches into our neighbor's contour. Update
+  // contourID to our own before fetching data. (The tessellator guarantees the
+  // invariant that "contourID == neighborContourID - 1".)
+  if (patchSpokeIdx == patchTessVertexStride &&
+      (contourIDWithFlags & TESS_FLAG_FIRST_IN_MEMORY) != 0u)
+  {
+    --contourID;
+    isContourClosingSpoke = true;
+  }
+
+  // Fetch and unpack the contour.
   // NOTE: The contourID is guaranteed to be >= 1 at this point, but clamp it
   // anyway because in the event of a bug, a buffer load at index "0u - 1" can
   // be very serious and hard to catch.
-  uint contourID = max(contourIDWithFlags & CONTOUR_ID_MASK, 1u);
-  uint4 contourData = STORAGE_BUFFER_LOAD4(@contourBuffer, contourID - 1u);
-  float2 midpoint = uintBitsToFloat(contourData.xy);
-  uint pathID = contourData.z & 0xffffu;
-  uint vertexIndex0 = contourData.w;
+  uint contourStartIdx = (max(contourID, 1u) - 1u) * 2u;
+  uint4 contourData = STORAGE_BUFFER_LOAD4(@contourBuffer, contourStartIdx);
+  float2 screenMidpoint = uintBitsToFloat(contourData.xy); // Pre-xformed by CPU
+  uint contourFlags = contourData.z;
+  uint pathID = contourFlags & CONTOUR_PATH_ID_MASK;
+  uint firstSpokeIndexMemory = contourData.w;
 
-  // Fetch and unpack the path.
-  float2x2 M = make_float2x2(
-      uintBitsToFloat(STORAGE_BUFFER_LOAD4(@pathBuffer, pathID * 4u)));
-  uint4 pathData = STORAGE_BUFFER_LOAD4(@pathBuffer, pathID * 4u + 1u);
-  float2 translate = uintBitsToFloat(pathData.xy);
-  ushort pathZIndex = cast_uint_to_ushort(pathData.z >> 16u);
-  float strokeRadius = .0;
-  if (isPolarStroke)
-  {
-    strokeRadius = uintBitsToFloat(
-        STORAGE_BUFFER_LOAD4(@pathBuffer, pathID * 4u + 2u).x);
-  }
+  // Fetch and unpack the common path data that rides along per contour.
+  // (Packing per contour eliminates a chained, dependent fetch on pathID and
+  // improves performance.)
+  uint4 contourPathData = STORAGE_BUFFER_LOAD4(
+      @contourBuffer,
+      contourStartIdx + 1u);
+  uint pathParams = contourPathData.x;
+  uint simplePaintValue = contourPathData.y;
+  ushort pathZIndex = cast_uint_to_ushort(pathParams >> 16u);
 
-  // Fix the tessellation vertex if we fetched the wrong one in order to
-  // guarantee we got the correct contour ID and flags, or if we belong to a
-  // mirrored contour and this vertex has an alternate position when mirrored.
-  // (Only midpoint-fan fan columns have one; the patch buffer gave outer
-  // cubics and the midpoint the same vertex either way. Strokes are never
-  // mirrored, so they only preserve the flag.)
-  uint mirroredContourFlag = contourIDWithFlags & MIRRORED_CONTOUR_CONTOUR_FLAG;
-  bool hasAlternateVertexPosition;
-  if (isPolarStroke)
+  if (isContourClosingSpoke)
   {
-    hasAlternateVertexPosition = false;
-  }
-  else if (isHairlineStroke)
-  {
-    hasAlternateVertexPosition = mirroredContourFlag != 0u;
-    // A mirrored contour runs backwards, so its outside flips.
-    if (hasAlternateVertexPosition)
-      outset = -outset;
-  }
-  else
-  {
-    hasAlternateVertexPosition = mirroredContourFlag != 0u &&
-                                 !isOuterCubicPatch && !isFillMidpointVertex;
-  }
-  if (hasAlternateVertexPosition)
-    patchSpokeIdx = patchSpokeIdx - 1;
-  if (patchSpokeIdx != vertexIDOnContour)
-  {
-    // This can peek one vertex before or after the contour, but the
-    // tessellator guarantees there is always at least one padding vertex at
-    // the beginning and end of the data.
-    int replacementTessVertexIdx = tessVertexIdx + patchSpokeIdx -
-                                   vertexIDOnContour;
-    uint4 replacementTessVertexData = TEXEL_FETCH(
+    // The contour-closing spoke reached into our neighbor's contour. It needs
+    // to either wrap back around to the starting spoke (fills, closed strokes),
+    // or else stay clamped at the final vertex (open strokes).
+    tessVertexData = TEXEL_FETCH(
         @tessVertexTexture,
-        tess_texel_coord(replacementTessVertexIdx));
-    if ((replacementTessVertexData.w &
-         (MIRRORED_CONTOUR_CONTOUR_FLAG | 0xffffu)) !=
-        (contourIDWithFlags & (MIRRORED_CONTOUR_CONTOUR_FLAG | 0xffffu)))
-    {
-      // We crossed over into a new contour. Fills are always closed and
-      // wrap to the first vertex in the contour; a stroke either wraps
-      // too or stays clamped at the final vertex of the contour.
-      //
-      // i.e., "bool isClosed = !isPolarStroke || (midpoint.x != 0.0);"
-      //
-      // Unfortunately, we can't word it the obvious way because Naga
-      // blows up if we emit any sort of operation on a specialization
-      // constant. Including "!isPolarStroke".
-      bool isClosed;
-      if (isPolarStroke)
-        isClosed = midpoint.x != .0;
-      else
-        isClosed = true;
-      if (isClosed)
-      {
-        tessVertexData = TEXEL_FETCH(
-            @tessVertexTexture,
-            tess_texel_coord(int(vertexIndex0)));
-      }
-    }
-    else
-    {
-      tessVertexData = replacementTessVertexData;
-    }
-    // MIRRORED_CONTOUR_CONTOUR_FLAG is not preserved at vertexIndex0.
-    // Preserve it here. By not preserving this flag, the normal and
-    // mirrored contour can both share the same contour record.
-    contourIDWithFlags = (tessVertexData.w & ~MIRRORED_CONTOUR_CONTOUR_FLAG) |
-                         mirroredContourFlag;
+        tess_texel_coord(
+            isContourClosed(contourFlags) ? int(firstSpokeIndexMemory)
+                                          : tessSpokeIdx - 1));
+    contourIDWithFlags = tessVertexData.w;
   }
 
-  float2 vertexPosition;
+  // Pre-transformed by the tessellator.
+  float2 screenCoord = uintBitsToFloat(tessVertexData.xy);
+
   if (isStroke())
   {
-    // Ensure strokes always emit clockwise triangles.
-    outset *= sign(determinant(M));
-
-    // Find the tangent angle of the curve at our vertex.
-    float theta = unpackTessTheta(tessVertexData.z);
-    float2 norm = float2(sin(theta), -cos(theta));
-    float2 origin = uintBitsToFloat(tessVertexData.xy);
-
-    float2 vertexOffset = norm;
-    float2 aaOutsetDir = norm;
     // NOTE: 'outset' is only ever -1, 0, or +1.
-    float aaOutsetMagnitude = (coverage == .0) ? outset : .0;
+    float aaOutsetPx = (coverage == .0) ? outset : .0;
 
     if (isPolarStroke)
     {
+      // Ensure strokes always emit clockwise triangles. A left-handed matrix
+      // and a mirrored (backwards) contour each flip the outside.
+      if (isExactlyOneFlagSet(
+              contourIDWithFlags,
+              TESS_FLAG_NEGATIVE_DETERMINANT,
+              TESS_FLAG_MIRRORED))
+      {
+        outset = -outset;
+        aaOutsetPx = -aaOutsetPx;
+      }
+
       // Joins only emanate from the outer side of the stroke (except full
       // round joins, which emit both sides like curves).
-      if ((contourIDWithFlags & LEFT_JOIN_CONTOUR_FLAG) != 0u)
+      if ((contourIDWithFlags & TESS_FLAG_LEFT_JOIN) != 0u)
         outset = min(outset, .0);
-      if ((contourIDWithFlags & RIGHT_JOIN_CONTOUR_FLAG) != 0u)
+      if ((contourIDWithFlags & TESS_FLAG_RIGHT_JOIN) != 0u)
         outset = max(outset, .0);
-
-      uint joinType = contourIDWithFlags & JOIN_TYPE_MASK;
-      if (joinType > ROUND_JOIN_CONTOUR_FLAG)
+      if ((contourIDWithFlags & TESS_FLAG_DS_OUT_STROKE_COLLAPSED) != 0u)
       {
-        bool isTan0 = (contourIDWithFlags & JOIN_TANGENT_0_CONTOUR_FLAG) != 0u;
-        bool isLeftJoin = (contourIDWithFlags & LEFT_JOIN_CONTOUR_FLAG) != 0u;
-        // This vertex belongs to a miter or bevel join. Begin by
-        // finding the bisector, which is the same as norm rotated by
-        // joinAngle/2. The tessellator already packed cos(joinAngle/2)
-        // (the miterRatio), so we use that.
-        float miterRatio = unpackTessMiterJoinRatio(tessVertexData.z);
-        // Trig identity to find sin(joinAngle/2).
-        // (miterRatio == cos(joinAngle/2).)
-        float sinJoinAngleOver2 = sqrt(max(1. - miterRatio * miterRatio, .0));
-        if (isTan0 == isLeftJoin)
-          sinJoinAngleOver2 = -sinJoinAngleOver2;
-        // Rotate norm by joinAngle/2 using a sin/cos rotation matrix.
-        float2x2 rot = float2x2(
-            miterRatio,
-            sinJoinAngleOver2,
-            -sinJoinAngleOver2,
-            miterRatio);
-        float2 bisector = MUL(rot, norm);
-        // Miter joins that are further away than 4x the stroke radius
-        // snap to bevel joins. A miter clip is a cap, and never snaps.
-        bool isBevel = joinType == BEVEL_JOIN_CONTOUR_FLAG ||
-                       (joinType != MITER_CLIP_JOIN_CONTOUR_FLAG &&
-                        miterRatio < .25);
-        // Bevels have 2 spokes and miters 3; a miter clip has 4,
-        // carrying an inner pair instead of a single center.
-        bool isInnerJoinSpoke = (contourIDWithFlags &
-                                 JOIN_TANGENT_INNER_CONTOUR_FLAG) != 0u;
-        if (joinType == MITER_CLIP_JOIN_CONTOUR_FLAG)
-        {
-          // For now, square caps are the only miter-clip: a
-          // 180-degree join whose miterLimit is 1. Simplify the
-          // miter-clip to only handle this specific case.
-          vertexOffset = norm + bisector;
-        }
-        else if (isInnerJoinSpoke || !isBevel)
-        {
-          // Fun little mathematical relationship: distance along the
-          // bisector to the bevel edge and to the miter corner turn
-          // out to be reciprocals of one another.
-          float t = isBevel ? miterRatio : 1. / miterRatio;
-          vertexOffset = bisector * t;
-        }
-        // Bevel spokes, the miter's center spoke, and the miter-clip's
-        // inner pair all outset their AA in the direction of the
-        // bisector.
-        if (isBevel || isInnerJoinSpoke)
-          aaOutsetDir = bisector;
-        // Rive always inkbleeds butt caps and bevel joins (partly to
-        // avoid hairline cracks and partly because it just makes the AA
-        // easier). This is not necessary for MSAA, but bleed out half a
-        // pixel anyway in MSAA so that strokes look the same in all
-        // modes.
-        if (!isAAPolarStroke && isBevel)
-          aaOutsetMagnitude = .5 * outset;
+        // The "shrinkbleed" inset for strokes collapsed this spoke onto the
+        // centerline. Fade it instead of insetting further.
+        coverage *= uintBitsToFloat(tessVertexData.z);
       }
+      else
+      {
+        // The tessellator already wrote every stroke outset, joins included, in
+        // screen space. Their lengths are normalized relative to
+        // "strokeRadius * matrixMaxScale". i.e.:
+        //
+        //   [0, 0xffff] => [-RIVE_MITER_LIMIT, +RIVE_MITER_LIMIT]
+        //
+        // (This works because strokeOutset is never wider than the miter
+        // limit.)
+        float2 strokeOutset = unpackUnorm2x16(tessVertexData.z) *
+                                  (2. * RIVE_MITER_LIMIT) +
+                              -RIVE_MITER_LIMIT;
+        // Strokes repurpose "screenMidpoint" since they don't use the real
+        // midpoint.
+        float strokeRadiusTimesMatrixMaxScale = screenMidpoint.y;
+        screenCoord += strokeOutset *
+                       (outset * strokeRadiusTimesMatrixMaxScale);
+      }
+      // Treat MSAA bevels (and butt caps) as a special case and manually
+      // inkbleed them 1/2px. MSAA doesn't need inkbleed, but every analytic AA
+      // mode inkbleeds bevels, so we do it in MSAA as well, just to match.
+      if ((contourIDWithFlags & TESS_FLAG_DS_OUT_MSAA_BEVEL) != 0u)
+        aaOutsetPx = .5 * outset;
     }
 
-    vertexPosition = MUL(M, origin + vertexOffset * (outset * strokeRadius)) +
-                     translate;
-    if (aaOutsetMagnitude != .0)
+    if (aaOutsetPx != .0)
     {
-      // Push outward from the stroke edge by 'aaOutsetMagnitude' in both
-      // screen dimensions.
-      // Using sign() instead of normalize() makes the AA line offset in
-      // "Manhattan" distance instead of Euclidean, which is exactly what
-      // we want for square pixels.
-      vertexPosition += sign(MUL(aaOutsetDir, inverse(M))) * aaOutsetMagnitude;
+      // AA outsets are always diagonal in screen space. This offsets the AA
+      // edge in "Manhattan" distance instead of Euclidean, which is exactly
+      // what we want for square pixels. The tessellator already decided which
+      // quadrant we should outset into.
+      if ((contourIDWithFlags & TESS_FLAG_DS_OUT_AA_LEFT) != 0u)
+        screenCoord.x -= aaOutsetPx;
+      else
+        screenCoord.x += aaOutsetPx;
+      if ((contourIDWithFlags & TESS_FLAG_DS_OUT_AA_UP) != 0u)
+        screenCoord.y -= aaOutsetPx;
+      else
+        screenCoord.y += aaOutsetPx;
     }
   }
-  else
+  else if (isFillMidpointVertex)
   {
-    // depthStencil fills never outset.
-    float2 origin = isFillMidpointVertex ? midpoint
-                                         : uintBitsToFloat(tessVertexData.xy);
-    vertexPosition = MUL(M, origin) + translate;
+    screenCoord = screenMidpoint;
   }
 
   // Paint matrices operate on the fragment shader's "_fragCoord", which
   // counts from memory row 0. A bottom up target needs it flipped into Rive
   // pixel space.
-  float2 fragCoord = vertexPosition;
+  float2 fragCoord = screenCoord;
   #ifdef @ENABLE_RENDER_TARGET_BOTTOM_UP
   if (uniforms.renderTargetBottomUp != 0u)
   {
@@ -374,12 +313,13 @@ VERTEX_MAIN(@drawVertexMain, Attrs, attrs, _vertexIdx, _instanceIdx)
   {
     // clipRectInverseMatrix transforms from pixel coordinates to a space
     // where the clipRect is the normalized rectangle: [-1, -1, 1, 1].
-    float2x2 clipRectInverseMatrix = make_float2x2(STORAGE_BUFFER_LOAD4(
-        @paintAuxBuffer,
-        pathID * PAINT_AUX_ENTRY_ELEMENT_COUNT + 2u));
-    float4 clipRectInverseTranslate = STORAGE_BUFFER_LOAD4(
-        @paintAuxBuffer,
-        pathID * PAINT_AUX_ENTRY_ELEMENT_COUNT + 3u);
+    float2x2 clipRectInverseMatrix = make_float2x2(
+        uintBitsToFloat(STORAGE_BUFFER_LOAD4(
+            @pathBuffer,
+            pathID * PATH_DATA_ELEMENT_COUNT + 5u)));
+    float4 clipRectInverseTranslate = uintBitsToFloat(STORAGE_BUFFER_LOAD4(
+        @pathBuffer,
+        pathID * PATH_DATA_ELEMENT_COUNT + 6u));
     set_clip_rect_plane_distances(
         clipRectInverseMatrix,
         clipRectInverseTranslate.xy,
@@ -399,12 +339,12 @@ VERTEX_MAIN(@drawVertexMain, Attrs, attrs, _vertexIdx, _instanceIdx)
   }
   else
   {
-    uint paintType = pathData.z & 0xfu;
+    uint paintType = pathParams & 0xfu;
     bool paintHasAdvancedBlend = false;
   #ifdef @ENABLE_ADVANCED_BLEND
     if (@ENABLE_ADVANCED_BLEND)
     {
-      uint blendMode = (pathData.z >> 4) & 0xfu;
+      uint blendMode = (pathParams >> 4) & 0xfu;
       v_blendMode = float(blendMode);
       paintHasAdvancedBlend = blendMode != BLEND_SRC_OVER;
     }
@@ -413,7 +353,7 @@ VERTEX_MAIN(@drawVertexMain, Attrs, attrs, _vertexIdx, _instanceIdx)
     // Unpack the paint once we have a position.
     if (paintType == SOLID_COLOR_PAINT_TYPE)
     {
-      v_paint = float4(unpackUnorm4x8(pathData.w));
+      v_paint = float4(unpackUnorm4x8(simplePaintValue));
       if (paintHasAdvancedBlend)
       {
         // Advanced blends take an unmultiplied color, so coverage only
@@ -427,15 +367,15 @@ VERTEX_MAIN(@drawVertexMain, Attrs, attrs, _vertexIdx, _instanceIdx)
     }
     else // Gradient.
     {
-      float2x2 paintMatrix = make_float2x2(STORAGE_BUFFER_LOAD4(
-          @paintAuxBuffer,
-          pathID * PAINT_AUX_ENTRY_ELEMENT_COUNT));
+      float2x2 paintMatrix = make_float2x2(uintBitsToFloat(STORAGE_BUFFER_LOAD4(
+          @pathBuffer,
+          pathID * PATH_DATA_ELEMENT_COUNT + 3u)));
 
-      float4 paintTranslate = STORAGE_BUFFER_LOAD4(
-          @paintAuxBuffer,
-          pathID * PAINT_AUX_ENTRY_ELEMENT_COUNT + 1u);
+      float4 paintTranslate = uintBitsToFloat(STORAGE_BUFFER_LOAD4(
+          @pathBuffer,
+          pathID * PATH_DATA_ELEMENT_COUNT + 4u));
 
-      float additivenessComplement = uintBitsToFloat(pathData.w);
+      float additivenessComplement = uintBitsToFloat(simplePaintValue);
       v_paint = packGradientData(
           fragCoord,
           paintMatrix,
@@ -447,14 +387,14 @@ VERTEX_MAIN(@drawVertexMain, Attrs, attrs, _vertexIdx, _instanceIdx)
     }
 
   #ifdef @ENABLE_MODULATED_IMAGE
-    if (@ENABLE_MODULATED_IMAGE && (pathData.z & PAINT_FLAG_HAS_IMAGE) != 0u)
+    if (@ENABLE_MODULATED_IMAGE && (pathParams & PAINT_FLAG_HAS_IMAGE) != 0u)
     {
-      float2x2 imageMatrix = make_float2x2(STORAGE_BUFFER_LOAD4(
-          @paintAuxBuffer,
-          pathID * PAINT_AUX_ENTRY_ELEMENT_COUNT + 4u));
-      float4 paintTranslateAndLOD = STORAGE_BUFFER_LOAD4(
-          @paintAuxBuffer,
-          pathID * PAINT_AUX_ENTRY_ELEMENT_COUNT + 5u);
+      float2x2 imageMatrix = make_float2x2(uintBitsToFloat(STORAGE_BUFFER_LOAD4(
+          @pathBuffer,
+          pathID * PATH_DATA_ELEMENT_COUNT + 7u)));
+      float4 paintTranslateAndLOD = uintBitsToFloat(STORAGE_BUFFER_LOAD4(
+          @pathBuffer,
+          pathID * PATH_DATA_ELEMENT_COUNT + 8u));
       float2 imageCoord = MUL(imageMatrix, fragCoord) + paintTranslateAndLOD.xy;
 
       // Add 1 to the LOD because a z value of 0 means "we don't have an
@@ -469,7 +409,7 @@ VERTEX_MAIN(@drawVertexMain, Attrs, attrs, _vertexIdx, _instanceIdx)
   #endif
   }
 
-  float4 pos = RENDER_TARGET_COORD_TO_CLIP_COORD(vertexPosition);
+  float4 pos = RENDER_TARGET_COORD_TO_CLIP_COORD(screenCoord);
   #ifdef @POST_INVERT_Y
   pos.y = -pos.y;
   #endif

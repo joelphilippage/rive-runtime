@@ -10,6 +10,7 @@
 #include "rive/input/focusable.hpp"
 #include "rive/math/aabb.hpp"
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cmath>
 #include <limits>
@@ -84,6 +85,20 @@ static std::vector<FocusNode*> sortedByTabIndex(
   return result;
 }
 
+// Whether `node` stands for content its scope hasn't built: the Focusable
+// backing its parent says so. Only a virtualized list's scope is backed by
+// one that can. Asked of a node with no stop in it, which needn't be empty:
+// a row that was built and then recycled can keep structural nodes.
+static bool isLatent(FocusNode* node)
+{
+  if (node->parent() == nullptr)
+  {
+    return false;
+  }
+  Focusable* owner = node->parent()->focusable();
+  return owner != nullptr && owner->revealFocusChild(node, false);
+}
+
 // The first stop in `node`'s subtree in pre-order: `node` itself when it is a
 // stop, else the first stop under its children in tab order. Null when the
 // subtree holds none.
@@ -92,7 +107,14 @@ static std::vector<FocusNode*> sortedByTabIndex(
 // scope, an authored canFocus=false container, a node whose FocusData died —
 // still has its children visited, so a parent's own flags never decide for its
 // children.
-static FocusNode* firstStopInSubtree(FocusNode* node)
+//
+// With `latent`, the walk also ends at the first node with no stop whose scope
+// says its content isn't built yet (see Focusable::revealFocusChild): null is
+// returned and `*latent` is that node. A caller that passes it checks it
+// before reading null as "no stop here".
+static FocusNode* firstStopInSubtree(
+    FocusNode* node,
+    FocusNode** latent = nullptr)
 {
   if (node == nullptr)
   {
@@ -104,18 +126,24 @@ static FocusNode* firstStopInSubtree(FocusNode* node)
   }
   for (FocusNode* child : sortedByTabIndex(node->children()))
   {
-    FocusNode* stop = firstStopInSubtree(child);
-    if (stop != nullptr)
+    FocusNode* stop = firstStopInSubtree(child, latent);
+    if (stop != nullptr || (latent != nullptr && *latent != nullptr))
     {
       return stop;
     }
+  }
+  if (latent != nullptr && isLatent(node))
+  {
+    *latent = node;
   }
   return nullptr;
 }
 
 // Mirror of firstStopInSubtree: the last stop in reverse pre-order, so
 // children (reverse tab order) come before `node` itself.
-static FocusNode* lastStopInSubtree(FocusNode* node)
+static FocusNode* lastStopInSubtree(
+    FocusNode* node,
+    FocusNode** latent = nullptr)
 {
   if (node == nullptr)
   {
@@ -124,21 +152,31 @@ static FocusNode* lastStopInSubtree(FocusNode* node)
   auto children = sortedByTabIndex(node->children());
   for (auto it = children.rbegin(); it != children.rend(); ++it)
   {
-    FocusNode* stop = lastStopInSubtree(*it);
-    if (stop != nullptr)
+    FocusNode* stop = lastStopInSubtree(*it, latent);
+    if (stop != nullptr || (latent != nullptr && *latent != nullptr))
     {
       return stop;
     }
   }
-  return isFocusStop(node) ? node : nullptr;
+  if (isFocusStop(node))
+  {
+    return node;
+  }
+  if (latent != nullptr && isLatent(node))
+  {
+    *latent = node;
+  }
+  return nullptr;
 }
 
-static FocusNode* firstStopAmong(const std::vector<FocusNode*>& siblings)
+static FocusNode* firstStopAmong(
+    const std::vector<FocusNode*>& siblings,
+    FocusNode** latent = nullptr)
 {
   for (FocusNode* sibling : siblings)
   {
-    FocusNode* stop = firstStopInSubtree(sibling);
-    if (stop != nullptr)
+    FocusNode* stop = firstStopInSubtree(sibling, latent);
+    if (stop != nullptr || (latent != nullptr && *latent != nullptr))
     {
       return stop;
     }
@@ -146,12 +184,14 @@ static FocusNode* firstStopAmong(const std::vector<FocusNode*>& siblings)
   return nullptr;
 }
 
-static FocusNode* lastStopAmong(const std::vector<FocusNode*>& siblings)
+static FocusNode* lastStopAmong(
+    const std::vector<FocusNode*>& siblings,
+    FocusNode** latent = nullptr)
 {
   for (auto it = siblings.rbegin(); it != siblings.rend(); ++it)
   {
-    FocusNode* stop = lastStopInSubtree(*it);
-    if (stop != nullptr)
+    FocusNode* stop = lastStopInSubtree(*it, latent);
+    if (stop != nullptr || (latent != nullptr && *latent != nullptr))
     {
       return stop;
     }
@@ -223,11 +263,11 @@ void FocusManager::dropFocusIfFocusTargetHidden()
     }
     if (stop != nullptr)
     {
-      setFocus(ref_rcp(stop));
+      setFocus(ref_rcp(stop), false);
       return;
     }
   }
-  clearFocus();
+  clearFocus(false);
 }
 
 void FocusManager::dropFocusIfFocusTargetHidden(const Artboard* rootArtboard)
@@ -306,7 +346,9 @@ void FocusManager::assignManager(rcp<FocusNode> node)
   node->m_manager = this;
 }
 
-void FocusManager::setFocus(rcp<FocusNode> node)
+void FocusManager::setFocus(rcp<FocusNode> node) { setFocus(node, true); }
+
+void FocusManager::setFocus(rcp<FocusNode> node, bool endsReveal)
 {
   // Focus lands exactly where it was asked to. There is no descent: a node
   // that can be focused is focused, children or not, and a node that cannot
@@ -316,6 +358,16 @@ void FocusManager::setFocus(rcp<FocusNode> node)
   if (node != nullptr && !focusNodeEligibleForFocus(node.get()))
   {
     return;
+  }
+  // Focus was sent somewhere, so a traversal still waiting for its target
+  // (see resolveReveal) has been overtaken. Not by a move the manager makes
+  // itself for a stop that left: scrolling the target into a virtualized
+  // list's window can take the row focus was on out of it. Decided before
+  // the change is announced, so a callback that sends focus elsewhere from
+  // inside it still ends the wait.
+  if (endsReveal)
+  {
+    m_revealTarget = nullptr;
   }
 
   if (node == m_primaryFocus)
@@ -346,7 +398,10 @@ bool FocusManager::hasPendingFocusRequests(const Artboard* rootArtboard) const
       return true;
     }
   }
-  return false;
+  // A traversal waiting for its target is settled by the same drains, and
+  // what is asked for meanwhile queues behind it.
+  return m_revealTarget != nullptr &&
+         !belongsToAnotherRoot(m_revealTarget.get(), rootArtboard);
 }
 
 bool FocusManager::applyFocusTraversal(uint32_t traversalKind)
@@ -453,6 +508,7 @@ void FocusManager::processPendingFocusRequests(const Artboard* rootArtboard)
       rootArtboard,
       /*keepUnapplied=*/true,
       /*allRoots=*/false);
+  resolveReveal(rootArtboard, /*allRoots=*/false, /*endOfFrame=*/false);
 }
 
 void FocusManager::processAllPendingFocusRequests()
@@ -461,6 +517,7 @@ void FocusManager::processAllPendingFocusRequests()
       nullptr,
       /*keepUnapplied=*/true,
       /*allRoots=*/true);
+  resolveReveal(nullptr, /*allRoots=*/true, /*endOfFrame=*/false);
 }
 
 void FocusManager::finishPendingFocusRequests(const Artboard* rootArtboard)
@@ -469,6 +526,7 @@ void FocusManager::finishPendingFocusRequests(const Artboard* rootArtboard)
       rootArtboard,
       /*keepUnapplied=*/false,
       /*allRoots=*/false);
+  resolveReveal(rootArtboard, /*allRoots=*/false, /*endOfFrame=*/true);
 }
 
 void FocusManager::finishAllPendingFocusRequests()
@@ -477,6 +535,7 @@ void FocusManager::finishAllPendingFocusRequests()
       nullptr,
       /*keepUnapplied=*/false,
       /*allRoots=*/true);
+  resolveReveal(nullptr, /*allRoots=*/true, /*endOfFrame=*/true);
 }
 
 void FocusManager::drainPendingFocusRequests(
@@ -513,8 +572,14 @@ void FocusManager::drainPendingFocusRequests(
   }
 }
 
-void FocusManager::clearFocus()
+void FocusManager::clearFocus() { clearFocus(true); }
+
+void FocusManager::clearFocus(bool endsReveal)
 {
+  if (endsReveal)
+  {
+    m_revealTarget = nullptr;
+  }
   if (m_primaryFocus)
   {
     // Move to local variable to keep node alive during notification.
@@ -605,10 +670,135 @@ void FocusManager::removeChild(rcp<FocusNode> child)
   // Clear focus if this node or descendant has focus
   if (hasFocus(child))
   {
-    clearFocus();
+    clearFocus(false);
   }
 
   detachChild(std::move(child));
+}
+
+void FocusManager::replaceChildren(
+    rcp<FocusNode> parent,
+    size_t index,
+    size_t removeCount,
+    const rcp<FocusNode>* nodes,
+    size_t nodeCount)
+{
+  if (!parent)
+  {
+    return;
+  }
+  auto& children = parent->m_children;
+  index = std::min(index, children.size());
+  removeCount = std::min(removeCount, children.size() - index);
+  if (removeCount == 0 && nodeCount == 0)
+  {
+    return;
+  }
+
+  // Focus held inside a child that leaves is cleared first, while the tree
+  // is whole, so the blur reaches every ancestor. At most one child holds
+  // it.
+  for (size_t i = index; i < index + removeCount; i++)
+  {
+    FocusNode* child = children[i].get();
+    if (!child->hasFocus())
+    {
+      continue;
+    }
+    bool stays = false;
+    for (size_t j = 0; j < nodeCount && !stays; j++)
+    {
+      stays = nodes[j].get() == child;
+    }
+    if (!stays)
+    {
+      // No blur handler edits the focus tree as it runs: a listener's
+      // actions are queued for the state machine's next advance, and the
+      // rest only set state. The range is therefore still the one asked
+      // for. One that did edit parent's children would need the range
+      // found again by node rather than by index; the clamp only keeps
+      // such a handler from sending this past the end.
+#ifndef NDEBUG
+      const size_t countBefore = children.size();
+      const FocusNode* firstBefore = children[index].get();
+      const FocusNode* lastBefore = children[index + removeCount - 1].get();
+#endif
+      clearFocus();
+      assert(
+          children.size() == countBefore &&
+          children[index].get() == firstBefore &&
+          children[index + removeCount - 1].get() == lastBefore);
+      index = std::min(index, children.size());
+      removeCount = std::min(removeCount, children.size() - index);
+    }
+    break;
+  }
+
+  markFocusableContentDirty();
+  parent->invalidateFocusableContent();
+
+  // A node that is already a child of parent only moves. Its parent pointer
+  // is cleared until it is placed below, which is what tells the replaced
+  // children that return from the ones that leave. Any other node joins
+  // this manager with its subtree, as in addChild.
+  for (size_t j = 0; j < nodeCount; j++)
+  {
+    const rcp<FocusNode>& node = nodes[j];
+    if (node->m_parent == parent.get())
+    {
+      node->m_parent = nullptr;
+      continue;
+    }
+    if (node->m_parent != nullptr)
+    {
+      node->removeFromParent();
+    }
+    else if (node->m_manager != nullptr)
+    {
+      // Only a node in a manager can be one of its roots.
+      node->m_manager->eraseRoot(node);
+    }
+    // The whole subtree joins, even when the node itself is already in
+    // this manager: a descendant may have been attached without one.
+    assignManager(node);
+  }
+  for (size_t i = index; i < index + removeCount; i++)
+  {
+    const rcp<FocusNode>& child = children[i];
+    if (child->m_parent == parent.get())
+    {
+      // Leaves for good, with its subtree, as in detachChild.
+      removeManager(child);
+      child->m_parent = nullptr;
+#ifdef TESTING
+      FocusNode::sm_childEdits++;
+#endif
+    }
+  }
+
+  // Size the gap once, then fill it.
+  const auto gap = children.begin() + static_cast<ptrdiff_t>(index);
+  if (nodeCount > removeCount)
+  {
+    children.insert(
+        gap + static_cast<ptrdiff_t>(removeCount),
+        nodeCount - removeCount,
+        rcp<FocusNode>());
+  }
+  else if (nodeCount < removeCount)
+  {
+    children.erase(
+        gap + static_cast<ptrdiff_t>(nodeCount),
+        gap + static_cast<ptrdiff_t>(removeCount));
+  }
+  for (size_t j = 0; j < nodeCount; j++)
+  {
+    nodes[j]->m_parent = parent.get();
+    children[index + j] = nodes[j];
+  }
+#ifdef TESTING
+  FocusNode::sm_childEdits += nodeCount;
+#endif
 }
 
 void FocusManager::detachChild(rcp<FocusNode> child)
@@ -684,18 +874,94 @@ private:
 };
 } // namespace
 
+FocusNode* FocusManager::traversalOrigin()
+{
+  // A traversal still waiting for its target stands where it is headed, so
+  // Tab pressed again before the content arrives goes on from there rather
+  // than from where focus was left.
+  resolveReveal(nullptr, /*allRoots=*/true, /*endOfFrame=*/false);
+  if (m_revealTarget != nullptr && m_revealTarget->manager() == this)
+  {
+    return m_revealTarget.get();
+  }
+  return m_primaryFocus.get();
+}
+
 bool FocusManager::focusNext()
 {
   dropFocusIfFocusTargetHidden();
   TraversalScope traversal(m_traversing);
-  return findNextFocusable(m_primaryFocus.get(), true) != nullptr;
+  return findNextFocusable(traversalOrigin(), true) != nullptr;
 }
 
 bool FocusManager::focusPrevious()
 {
   dropFocusIfFocusTargetHidden();
   TraversalScope traversal(m_traversing);
-  return findNextFocusable(m_primaryFocus.get(), false) != nullptr;
+  return findNextFocusable(traversalOrigin(), false) != nullptr;
+}
+
+void FocusManager::resolveReveal(
+    const Artboard* rootArtboard,
+    bool allRoots,
+    bool endOfFrame)
+{
+  if (m_revealTarget == nullptr)
+  {
+    return;
+  }
+  FocusNode* target = m_revealTarget.get();
+  if (target->manager() != this)
+  {
+    // Its item left the list.
+    m_revealTarget = nullptr;
+    return;
+  }
+  if (!allRoots && belongsToAnotherRoot(target, rootArtboard))
+  {
+    return;
+  }
+  const bool forward = m_revealForward;
+  // The same walk a traversal makes, so what the target holds that isn't
+  // built in its turn (a row of a virtualized list inside the row that just
+  // arrived) is waited for rather than passed over for a later stop.
+  FocusNode* latent = nullptr;
+  FocusNode* stop = forward ? firstStopInSubtree(target, &latent)
+                            : lastStopInSubtree(target, &latent);
+  if (latent != nullptr && latent != target)
+  {
+    rcp<FocusNode> inner = ref_rcp(latent);
+    if (latent->parent()->focusable()->revealFocusChild(latent, true))
+    {
+      m_revealTarget = std::move(inner);
+      m_revealFrames = 0;
+    }
+    return;
+  }
+  if (stop != nullptr)
+  {
+    TraversalScope traversal(m_traversing);
+    setFocus(ref_rcp(stop));
+    return;
+  }
+  // What was just built may not have had the update that makes its stops
+  // eligible, so only the end of a frame reads "no stop" as final.
+  if (!endOfFrame)
+  {
+    return;
+  }
+  if (isLatent(target))
+  {
+    if (++m_revealFrames > maxRevealFrames)
+    {
+      m_revealTarget = nullptr;
+    }
+    return;
+  }
+  // Built, with nothing to land on: the walk goes on from it.
+  rcp<FocusNode> from = std::move(m_revealTarget);
+  TraversalScope traversal(m_traversing);
+  findNextFocusable(from.get(), forward);
 }
 
 // Root-space world position from FocusNode. Live focusable geometry first;
@@ -784,7 +1050,8 @@ static bool subtreeHasFocusableContent(const std::vector<rcp<FocusNode>>& nodes)
     // runtimes (e.g. attaching tab/shift+tab listeners in JS). Unbacked
     // nodes with canFocus=false are structural scopes and don't count on
     // their own.
-    if (node->focusable() != nullptr || node->canFocus())
+    if ((node->focusable() != nullptr && node->focusable()->isFocusContent()) ||
+        node->canFocus())
     {
       return true;
     }
@@ -798,6 +1065,13 @@ static bool subtreeHasFocusableContent(const std::vector<rcp<FocusNode>>& nodes)
 
 bool FocusManager::hasFocusableContent() const
 {
+  // A row being waited for is content: every built stop may have left the
+  // window on the way to it, and a host that drops keyboard focus on a no
+  // here (Flutter's canRequestFocus) doesn't get it back when focus lands.
+  if (m_revealTarget != nullptr)
+  {
+    return true;
+  }
   if (m_focusableContentDirty)
   {
     m_hasFocusableContent = subtreeHasFocusableContent(m_rootNodes);
@@ -1122,7 +1396,48 @@ bool FocusManager::keyInput(
     bool isRepeat)
 {
   dropFocusIfFocusTargetHidden();
-  if (captureKeyInput(key, modifiers, isPressed, isRepeat))
+  // A press decides for its whole keystroke. A capture listener that names
+  // a key claims every phase of it on its own, but one whose action hit()
+  // the press may let the repeats and release through, and what's inside
+  // it would get half a keystroke. So they run the capture phase only down
+  // to the node that claimed the press, whose listeners and those outside
+  // it still watch, and never bubble.
+  auto pressed = std::find_if(
+      m_capturedPresses.begin(),
+      m_capturedPresses.end(),
+      [key](const CapturedPress& press) { return press.key == key; });
+  if (isPressed && !isRepeat)
+  {
+    // A new press decides afresh, even when a release never came.
+    if (pressed != m_capturedPresses.end())
+    {
+      m_capturedPresses.erase(pressed);
+    }
+    auto claimedBy = captureKeyInputTo(
+        nullptr,
+        key,
+        modifiers,
+        isPressed,
+        isRepeat);
+    if (claimedBy != nullptr)
+    {
+      m_capturedPresses.push_back({key, std::move(claimedBy)});
+      return true;
+    }
+  }
+  else if (pressed != m_capturedPresses.end())
+  {
+    rcp<FocusNode> boundary = pressed->claimedBy;
+    if (!isPressed)
+    {
+      m_capturedPresses.erase(pressed);
+    }
+    captureKeyInputTo(boundary.get(), key, modifiers, isPressed, isRepeat);
+    return true;
+  }
+  else if (
+      captureKeyInputTo(nullptr, key, modifiers, isPressed, isRepeat) !=
+      nullptr)
   {
     return true;
   }
@@ -1139,37 +1454,81 @@ bool FocusManager::keyInput(
   return false;
 }
 
+std::vector<rcp<FocusNode>> FocusManager::capturePath(
+    const FocusNode* boundary) const
+{
+  FocusNode* node = m_primaryFocus.get();
+  // Nothing below a boundary on the path takes part. One that left the
+  // path has nothing on it inside it, so the whole path does.
+  if (boundary != nullptr)
+  {
+    FocusNode* ancestor = node;
+    while (ancestor != nullptr && ancestor != boundary)
+    {
+      ancestor = ancestor->parent();
+    }
+    if (ancestor != nullptr)
+    {
+      node = ancestor;
+    }
+  }
+  // Most trees have nothing in the capture phase, and for them this walk
+  // only reads one flag per ancestor.
+  while (node != nullptr && !node->capturesInput())
+  {
+    node = node->parent();
+  }
+  std::vector<rcp<FocusNode>> path;
+  if (node == nullptr)
+  {
+    return path;
+  }
+  // The capture phase runs outermost first, so collect the nodes that take
+  // part and hand them back reversed. Held by reference: a listener's
+  // actions can tear down part of the tree before the walk reaches it.
+  for (; node != nullptr; node = node->parent())
+  {
+    if (node->capturesInput())
+    {
+      path.push_back(ref_rcp(node));
+    }
+  }
+  std::reverse(path.begin(), path.end());
+  return path;
+}
+
 bool FocusManager::captureKeyInput(
     Key key,
     KeyModifiers modifiers,
     bool isPressed,
     bool isRepeat)
 {
-  // Most trees have nothing in the capture phase, and for them this walk
-  // only reads one flag per ancestor.
-  FocusNode* node = m_primaryFocus.get();
-  while (node != nullptr && !node->capturesKeyInput())
+  return captureKeyInputTo(nullptr, key, modifiers, isPressed, isRepeat) !=
+         nullptr;
+}
+
+rcp<FocusNode> FocusManager::captureKeyInputTo(
+    const FocusNode* boundary,
+    Key key,
+    KeyModifiers modifiers,
+    bool isPressed,
+    bool isRepeat)
+{
+  for (auto& node : capturePath(boundary))
   {
-    node = node->parent();
-  }
-  if (node == nullptr)
-  {
-    return false;
-  }
-  // The capture phase runs outermost first, so collect the nodes that take
-  // part and walk them back down. Held by reference: a listener's actions
-  // can tear down part of the tree before the walk reaches it.
-  std::vector<rcp<FocusNode>> path;
-  for (; node != nullptr; node = node->parent())
-  {
-    if (node->capturesKeyInput())
+    if (node->captureKeyInput(key, modifiers, isPressed, isRepeat))
     {
-      path.push_back(ref_rcp(node));
+      return std::move(node);
     }
   }
-  for (auto itr = path.rbegin(); itr != path.rend(); ++itr)
+  return nullptr;
+}
+
+bool FocusManager::captureTextInput(const std::string& text)
+{
+  for (const auto& node : capturePath(nullptr))
   {
-    if ((*itr)->captureKeyInput(key, modifiers, isPressed, isRepeat))
+    if (node->captureTextInput(text))
     {
       return true;
     }
@@ -1180,6 +1539,10 @@ bool FocusManager::captureKeyInput(
 bool FocusManager::textInput(const std::string& text)
 {
   dropFocusIfFocusTargetHidden();
+  if (captureTextInput(text))
+  {
+    return true;
+  }
   // Bubble up through focus tree until someone handles the input
   FocusNode* node = m_primaryFocus.get();
   while (node != nullptr)
@@ -1367,7 +1730,10 @@ std::vector<FocusNode*> FocusManager::siblingsOf(FocusNode* node) const
 // Only a scope is asked. A childless node's edgeBehavior has never applied and
 // still doesn't (see FocusNode::edgeBehavior) — asking it here would let an
 // authored closedLoop on a leaf wrap the leaf onto itself and trap focus.
-FocusNode* FocusManager::nextFocusStop(FocusNode* current, bool forward) const
+FocusNode* FocusManager::nextFocusStop(
+    FocusNode* current,
+    bool forward,
+    FocusNode** outLatent) const
 {
   // Nothing focused, or focus is sitting on a node this manager does not
   // own: detachChild takes a subtree out of the manager while deliberately
@@ -1379,7 +1745,8 @@ FocusNode* FocusManager::nextFocusStop(FocusNode* current, bool forward) const
   if (current == nullptr || current->manager() != this)
   {
     auto roots = sortedByTabIndex(m_rootNodes);
-    return forward ? firstStopAmong(roots) : lastStopAmong(roots);
+    return forward ? firstStopAmong(roots, outLatent)
+                   : lastStopAmong(roots, outLatent);
   }
 
   if (forward)
@@ -1389,8 +1756,8 @@ FocusNode* FocusManager::nextFocusStop(FocusNode* current, bool forward) const
     // out of the order with it.
     for (FocusNode* child : sortedByTabIndex(current->children()))
     {
-      FocusNode* stop = firstStopInSubtree(child);
-      if (stop != nullptr)
+      FocusNode* stop = firstStopInSubtree(child, outLatent);
+      if (stop != nullptr || *outLatent != nullptr)
       {
         return stop;
       }
@@ -1409,7 +1776,8 @@ FocusNode* FocusManager::nextFocusStop(FocusNode* current, bool forward) const
           // Wrap within this subtree. With one stop left in it (or
           // none) this lands back on `current` (or nowhere), which
           // the caller reads as no change rather than looping.
-          return forward ? firstStopInSubtree(node) : lastStopInSubtree(node);
+          return forward ? firstStopInSubtree(node, outLatent)
+                         : lastStopInSubtree(node, outLatent);
         case EdgeBehavior::stop:
           return current;
         case EdgeBehavior::parentScope:
@@ -1428,8 +1796,8 @@ FocusNode* FocusManager::nextFocusStop(FocusNode* current, bool forward) const
     {
       for (size_t i = index + 1; i < siblings.size(); i++)
       {
-        FocusNode* stop = firstStopInSubtree(siblings[i]);
-        if (stop != nullptr)
+        FocusNode* stop = firstStopInSubtree(siblings[i], outLatent);
+        if (stop != nullptr || *outLatent != nullptr)
         {
           return stop;
         }
@@ -1439,8 +1807,8 @@ FocusNode* FocusManager::nextFocusStop(FocusNode* current, bool forward) const
     {
       for (size_t i = index; i-- > 0;)
       {
-        FocusNode* stop = lastStopInSubtree(siblings[i]);
-        if (stop != nullptr)
+        FocusNode* stop = lastStopInSubtree(siblings[i], outLatent);
+        if (stop != nullptr || *outLatent != nullptr)
         {
           return stop;
         }
@@ -1467,9 +1835,25 @@ FocusNode* FocusManager::nextFocusStop(FocusNode* current, bool forward) const
 }
 
 FocusNode* FocusManager::findNextFocusable(FocusNode* current, bool forward)
-    const
 {
-  FocusNode* next = nextFocusStop(current, forward);
+  FocusNode* latent = nullptr;
+  FocusNode* next = nextFocusStop(current, forward, &latent);
+  if (latent != nullptr)
+  {
+    // The next stop in order is in content that isn't built: a row of a
+    // virtualized list outside its window. Ask for it and wait, rather than
+    // skip to whatever happens to be built. Focus stays where it is until
+    // resolveReveal lands it.
+    rcp<FocusNode> target = ref_rcp(latent);
+    if (!latent->parent()->focusable()->revealFocusChild(latent, true))
+    {
+      return nullptr;
+    }
+    m_revealTarget = std::move(target);
+    m_revealForward = forward;
+    m_revealFrames = 0;
+    return latent;
+  }
   if (next == current)
   {
     // An edge that says stop, or a closed loop with nothing else left in
@@ -1480,7 +1864,7 @@ FocusNode* FocusManager::findNextFocusable(FocusNode* current, bool forward)
   // A null `next` with focus set is the walk running off the end of the root
   // list, which clears focus. ref_rcp is null-safe and setFocus(nullptr)
   // clears, so this stays one call.
-  const_cast<FocusManager*>(this)->setFocus(ref_rcp(next));
+  setFocus(ref_rcp(next));
   return next;
 }
 

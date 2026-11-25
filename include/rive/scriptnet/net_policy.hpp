@@ -7,6 +7,7 @@
 #include "rive/scriptnet/http.hpp"
 
 #include <string>
+#include <vector>
 
 namespace rive::scriptnet
 {
@@ -25,13 +26,19 @@ struct NetLimits
   uint32_t maxQueuedBodyBytesPerOwner = 32 * 1024 * 1024;
   /// Answers one VM may have that poll() has yet to deliver, counting those
   /// in flight, and their body bytes; while either is reached, its requests
-  /// wait to start. A body's size is known only once it arrives, so the
-  /// bytes held can exceed the cap by what is in flight, at most
-  /// maxInFlightPerOwner times maxResponseBodyBytes.
+  /// wait to start. A body read as it arrives counts its unread bytes, and
+  /// its transport waits once they fill an equal share of the bytes for
+  /// each request the VM may have in flight. One handed over whole is sized
+  /// only once it arrives, so those can exceed the cap by what is in
+  /// flight, at most maxInFlightPerOwner times maxResponseBodyBytes.
   uint32_t maxUndeliveredPerOwner = 64;
   uint32_t maxUndeliveredBytesPerOwner = 64 * 1024 * 1024;
   uint32_t maxRequestBodyBytes = 8 * 1024 * 1024;
+  /// The largest body handed over whole. One read as it arrives has no
+  /// limit here; a transport that only reports whole responses keeps this.
   uint32_t maxResponseBodyBytes = 16 * 1024 * 1024;
+  /// How long a response may take. Its body is not timed when it is read as
+  /// it arrives, from a transport that reports it so.
   uint32_t defaultTimeoutMs = 30 * 1000;
   uint32_t maxTimeoutMs = 60 * 1000;
   /// How long past its own timeout a request may go unanswered before
@@ -45,9 +52,15 @@ struct NetLimits
   /// request, as a browser allows.
   uint32_t maxRedirects = 20;
   /// Lets a host resolve to a local or private address, which a transport
-  /// that checks addresses (Windows) refuses otherwise. For tests against a
-  /// server on loopback; off everywhere else.
+  /// that checks addresses (Windows, curl) refuses otherwise. For tests against
+  /// a server on loopback; off everywhere else.
   bool allowLocalAddresses = false;
+  /// Hosts scripts may fetch from, checked on every request and on every
+  /// redirect a transport follows: "*" for any host the other rules allow,
+  /// an exact name, or "*.example.com" for its subdomains, not
+  /// example.com itself. Case and a trailing dot don't matter. Empty
+  /// allows none.
+  std::vector<std::string> allowedHosts = {"*"};
 };
 
 /// The rules every script request passes before a transport sees it, and
@@ -62,9 +75,12 @@ struct NetLimits
 /// address (localtest.me, 10.0.0.1.nip.io, an intranet name) is refused
 /// before the request is sent, as a browser's private network access check
 /// refuses it, and a connection through a proxy is the proxy's to judge.
-/// Known gap, to be closed later: the Apple transport does not check yet.
-/// There, since only https: is allowed, the server must still hold a valid
-/// certificate for that name, which rules out routers and most local
+/// The curl transport checks each address but a proxy's before it opens a
+/// socket to it, and again before each request on it. Neither checks the
+/// host's own rive-cloud endpoint (HttpRequest::hostChosen).
+/// Known gap, to be closed later: the Apple and Android transports do not
+/// check yet. There, since only https: is allowed, the server must still hold a
+/// valid certificate for that name, which rules out routers and most local
 /// devices but not intranet sites with public certificates, and a failed
 /// connection still tells a script whether something answered.
 class NetPolicy

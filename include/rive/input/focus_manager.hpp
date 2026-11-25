@@ -120,6 +120,22 @@ public:
   // Remove child from its current parent (clears focus if needed)
   void removeChild(rcp<FocusNode> child);
 
+  // Replace `removeCount` children of parent, from the index-th, with
+  // `nodes`, in order: one pass over the children however many change,
+  // where adding or removing them one at a time is a pass each. A replaced
+  // child that is in `nodes` only moves, keeping its focus state as
+  // detachChild + addChild would; one that isn't leaves as by removeChild.
+  // Any other node joins as by addChild. `nodes` must hold no nulls, no
+  // node twice, and no child of parent from outside the replaced range.
+  // It must be storage of the caller's own: not any node's children nor a
+  // manager's roots, which this edits in place while it reads `nodes`.
+  void replaceChildren(
+      rcp<FocusNode> parent,
+      size_t index,
+      size_t removeCount,
+      const rcp<FocusNode>* nodes,
+      size_t nodeCount);
+
   // Detach child from its current parent WITHOUT clearing focus. Use this
   // when reordering an existing node (e.g. rebuilding the hierarchy) so the
   // primary focus and its blur/focus notifications are preserved. For genuine
@@ -176,6 +192,10 @@ public:
   /// finishPendingFocusRequests). Focus is latest-wins, so the oldest
   /// request is the one to drop.
   static constexpr size_t maxPendingFocusRequests = 64;
+
+  /// Frames a traversal waits for content it asked to have revealed (a
+  /// virtualized list scrolling a row into its window) before giving up.
+  static constexpr uint8_t maxRevealFrames = 240;
 
   /// Requests apply immediately when they can: only an attempt that doesn't
   /// take (the stale-components case above) is queued for retry, so focus
@@ -234,20 +254,29 @@ public:
 
   // === Input Routing ===
 
-  /// Routes a key event to the primary focus. Nodes flagged
-  /// capturesKeyInput are offered it first, root first (see
-  /// captureKeyInput); unless one of them claims it, it then bubbles from
-  /// the primary focus up through its ancestors until one handles it.
+  /// Routes a key event to the primary focus. Nodes flagged capturesInput
+  /// are offered it first, root first (see captureKeyInput); unless one of
+  /// them claims it, it then bubbles from the primary focus up through its
+  /// ancestors until one handles it. A key whose press the capture phase
+  /// claimed has its repeats and release kept from the bubble too, and from
+  /// the capture listeners inside the node that claimed it.
   bool keyInput(Key key, KeyModifiers modifiers, bool isPressed, bool isRepeat);
   /// The capture phase of keyInput on its own: offers the key to the nodes
-  /// on the focus path flagged capturesKeyInput, outermost first, stopping
-  /// at the first that claims it.
+  /// on the focus path flagged capturesInput, outermost first, stopping at
+  /// the first that claims it.
   bool captureKeyInput(
       Key key,
       KeyModifiers modifiers,
       bool isPressed,
       bool isRepeat);
+  /// Routes typed text to the primary focus, through the same two phases
+  /// as keyInput: captureTextInput first, then the bubble.
   bool textInput(const std::string& text);
+  /// The capture phase of textInput on its own: offers the text to the
+  /// nodes on the focus path flagged capturesInput, outermost first,
+  /// stopping at the first that claims it, so a TextInput under them never
+  /// inserts it.
+  bool captureTextInput(const std::string& text);
 
   /// The selected text of the focused element (bubbling up like textInput
   /// until a focusable reports a non-empty selection). Empty when nothing
@@ -318,7 +347,35 @@ private:
   /// never can (its target is gone). False means "try again later".
   bool applyPendingFocusRequest(const PendingFocusRequest& request);
 
+  // Focus changes that leave a waiting traversal be when endsReveal is
+  // false: the manager's own, for a stop that was removed or hidden.
+  void setFocus(rcp<FocusNode> node, bool endsReveal);
+  void clearFocus(bool endsReveal);
+  /// The nodes on the path to the primary focus that take part in a
+  /// capture phase, outermost first, from `boundary` outward when it is on
+  /// that path. Empty, after reading one flag per ancestor, for every tree
+  /// without capture listeners.
+  std::vector<rcp<FocusNode>> capturePath(const FocusNode* boundary) const;
+  /// The key capture phase, down to `boundary` when it is on the focus
+  /// path. Returns the node whose listeners claimed the key, null for none.
+  rcp<FocusNode> captureKeyInputTo(
+      const FocusNode* boundary,
+      Key key,
+      KeyModifiers modifiers,
+      bool isPressed,
+      bool isRepeat);
   rcp<FocusNode> m_primaryFocus;
+  // A key whose press the capture phase claimed, and the node that claimed
+  // it. Its repeats and release stay out of the bubble and away from the
+  // capture listeners inside that node, so a script's hit() on a press
+  // never hands them the rest of that keystroke.
+  struct CapturedPress
+  {
+    Key key;
+    rcp<FocusNode> claimedBy;
+  };
+  // Rarely more than one.
+  std::vector<CapturedPress> m_capturedPresses;
   rcp<FocusNode> m_pressFocus;
   std::vector<rcp<FocusNode>> m_rootNodes;
   std::vector<PendingFocusRequest> m_pendingFocusRequests;
@@ -327,6 +384,22 @@ private:
   mutable bool m_hasFocusableContent = false;
   mutable bool m_focusableContentDirty = true;
   bool m_traversing = false;
+  // A traversal that reached content its owner hasn't built (see
+  // Focusable::revealFocusChild) waits here for it: the child to land in,
+  // the way the walk was going, and how many frames it has waited.
+  bool m_revealForward = true;
+  uint8_t m_revealFrames = 0;
+  rcp<FocusNode> m_revealTarget;
+  /// Lands the waiting traversal once its target holds a stop. At the end
+  /// of a frame a target that was built without one is walked past, and one
+  /// still not built after maxRevealFrames is given up on.
+  void resolveReveal(
+      const Artboard* rootArtboard,
+      bool allRoots,
+      bool endOfFrame);
+  /// The node a traversal starts from: where a waiting one is headed, else
+  /// the primary focus.
+  FocusNode* traversalOrigin();
   void removeManager(rcp<FocusNode>);
   /// Point `node` and every descendant at this manager. Counterpart to
   /// removeManager; a subtree joining the manager has to be claimed whole,
@@ -348,8 +421,15 @@ private:
   /// lands on, in pre-order over the focus tree. Returns `current` itself
   /// when an edge behavior refuses to move, and null when the walk runs off
   /// the end of the root list. Pure: it decides, findNextFocusable applies.
-  FocusNode* nextFocusStop(FocusNode* current, bool forward) const;
-  FocusNode* findNextFocusable(FocusNode* current, bool forward) const;
+  ///
+  /// When the walk reaches a child whose content isn't built before it
+  /// reaches a stop, it ends there: null is returned and `outLatent` is
+  /// that child.
+  FocusNode* nextFocusStop(
+      FocusNode* current,
+      bool forward,
+      FocusNode** outLatent) const;
+  FocusNode* findNextFocusable(FocusNode* current, bool forward);
   FocusNode* findNodeInDirection(FocusNode* current, Direction direction) const;
 };
 

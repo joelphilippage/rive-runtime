@@ -392,12 +392,13 @@ bool ScriptingVM::callDataConvert(
   return true;
 }
 
-void ScriptingVM::callListenerPerform(
+HitResult ScriptingVM::callListenerPerform(
     ScriptedObject* object,
     int selfRef,
     const ListenerInvocation& invocation)
 {
   lua_State* L = m_state;
+  HitResult hitResult = HitResult::none;
   rive_lua_pushRef(L, selfRef);
   // Stack: [self]
   // Probe the fields directly (rather than gating on performs()/
@@ -408,14 +409,21 @@ void ScriptingVM::callListenerPerform(
   {
     // Stack: [self, performAction]
     lua_pushvalue(L, -2);
-    rive_lua_push_scripted_invocation(L, invocation);
-    // Stack: [self, performAction, self, invocation]
+    auto scriptedInvocation = rive_lua_push_scripted_invocation(L, invocation);
+    // Anchor the invocation past the call so its hit result read cannot
+    // race GC.
+    lua_pushvalue(L, -1);
+    lua_insert(L, -4);
+    // Stack: [self, invocation, performAction, self, invocation]
     if (static_cast<lua_Status>(rive_lua_pcall_with_context(L, object, 2, 0)) !=
         LUA_OK)
     {
-      // Stack: [self, status]
+      // Stack: [self, invocation, status]
       lua_pop(L, 1);
     }
+    // Stack: [self, invocation]
+    hitResult = rive_lua_end_scripted_invocation(L, scriptedInvocation);
+    lua_pop(L, 1);
     // Stack: [self]
   }
   else
@@ -426,14 +434,24 @@ void ScriptingVM::callListenerPerform(
       // Stack: [self, perform]
       lua_pushvalue(L, -2);
       // Stack: [self, perform, self]
-      rive_lua_push_pointer_arg_for_perform(L, invocation);
-      // Stack: [self, perform, self, pointerEvent]
+      auto pointerEvent = rive_lua_push_pointer_arg_for_perform(L, invocation);
+      // Anchor the event past the call so its hit result read cannot
+      // race GC.
+      lua_pushvalue(L, -1);
+      lua_insert(L, -4);
+      // Stack: [self, pointerEvent, perform, self, pointerEvent]
       if (static_cast<lua_Status>(
               rive_lua_pcall_with_context(L, object, 2, 0)) != LUA_OK)
       {
-        // Stack: [self, status]
+        // Stack: [self, pointerEvent, status]
         lua_pop(L, 1);
       }
+      // Stack: [self, pointerEvent]
+      if (invocation.asPointer() != nullptr)
+      {
+        hitResult = pointerEvent->m_hitResult;
+      }
+      lua_pop(L, 1);
       // Stack: [self]
     }
     else
@@ -443,6 +461,7 @@ void ScriptingVM::callListenerPerform(
   }
   // Stack: [self]
   lua_pop(L, 1);
+  return hitResult;
 }
 
 void ScriptingVM::callDraw(
@@ -633,18 +652,21 @@ bool ScriptingVM::callKeyboardEvent(
   // Stack: [self, field]
   lua_pushvalue(L, -2);
   // Stack: [self, field, self]
-  lua_newrive<ScriptedKeyboardInvocation>(
+  auto keyEvent = lua_newrive<ScriptedKeyboardInvocation>(
       L,
       key,
       modifiers,
       isPressed,
       isRepeat);
-  // Stack: [self, field, self, keyEvent]
+  // Anchor the event past the call so its hit result read cannot race GC.
+  lua_pushvalue(L, -1);
+  lua_insert(L, -4);
+  // Stack: [self, keyEvent, field, self, keyEvent]
   if (static_cast<lua_Status>(rive_lua_pcall_with_context(L, object, 2, 1)) !=
       LUA_OK)
   {
     fprintf(stderr, "%s failed\n", "keyboardEvent");
-    // Stack: [self, status]
+    // Stack: [self, keyEvent, status]
     rive_lua_pop(L, 1);
   }
   else
@@ -653,11 +675,16 @@ bool ScriptingVM::callKeyboardEvent(
     {
       shouldStopPropagation = lua_toboolean(L, -1);
     }
-    // Stack: [self, result]
+    // Stack: [self, keyEvent, result]
     rive_lua_pop(L, 1);
   }
-  // Stack: [self]
-  rive_lua_pop(L, 1);
+  // Returning true or calling hit() on the event both stop it.
+  if (keyEvent->m_hitResult == HitResult::hitOpaque)
+  {
+    shouldStopPropagation = true;
+  }
+  // Stack: [self, keyEvent]
+  rive_lua_pop(L, 2);
   return shouldStopPropagation;
 }
 
@@ -680,13 +707,16 @@ bool ScriptingVM::callTextEvent(
   // Stack: [self, field]
   lua_pushvalue(L, -2);
   // Stack: [self, field, self]
-  lua_newrive<ScriptedTextInputInvocation>(L, text);
-  // Stack: [self, field, self, textInvocation]
+  auto textEvent = lua_newrive<ScriptedTextInputInvocation>(L, text);
+  // Anchor the event past the call so its hit result read cannot race GC.
+  lua_pushvalue(L, -1);
+  lua_insert(L, -4);
+  // Stack: [self, textInvocation, field, self, textInvocation]
   if (static_cast<lua_Status>(rive_lua_pcall_with_context(L, object, 2, 1)) !=
       LUA_OK)
   {
     fprintf(stderr, "%s failed\n", "textEvent");
-    // Stack: [self, status]
+    // Stack: [self, textInvocation, status]
     rive_lua_pop(L, 1);
   }
   else
@@ -695,11 +725,16 @@ bool ScriptingVM::callTextEvent(
     {
       shouldStopPropagation = lua_toboolean(L, -1);
     }
-    // Stack: [self, result]
+    // Stack: [self, textInvocation, result]
     rive_lua_pop(L, 1);
   }
-  // Stack: [self]
-  rive_lua_pop(L, 1);
+  // Returning true or calling hit() on the event both stop it.
+  if (textEvent->m_hitResult == HitResult::hitOpaque)
+  {
+    shouldStopPropagation = true;
+  }
+  // Stack: [self, textInvocation]
+  rive_lua_pop(L, 2);
   return shouldStopPropagation;
 }
 
@@ -901,7 +936,11 @@ bool ScriptingVM::callLayoutMeasure(
   return true;
 }
 
-void ScriptingVM::setInputBoolean(int selfRef, const char* name, bool value)
+void ScriptingVM::setInputBoolean(
+    int selfRef,
+    const char* name,
+    ScriptedObject*,
+    bool value)
 {
   lua_State* L = m_state;
   rive_lua_pushRef(L, selfRef);
@@ -910,7 +949,11 @@ void ScriptingVM::setInputBoolean(int selfRef, const char* name, bool value)
   rive_lua_pop(L, 1);
 }
 
-void ScriptingVM::setInputNumber(int selfRef, const char* name, float value)
+void ScriptingVM::setInputNumber(
+    int selfRef,
+    const char* name,
+    ScriptedObject*,
+    float value)
 {
   lua_State* L = m_state;
   rive_lua_pushRef(L, selfRef);
@@ -922,6 +965,7 @@ void ScriptingVM::setInputNumber(int selfRef, const char* name, float value)
 void ScriptingVM::setInputUnsigned(
     int selfRef,
     const char* name,
+    ScriptedObject*,
     uint32_t value)
 {
   lua_State* L = m_state;
@@ -934,11 +978,30 @@ void ScriptingVM::setInputUnsigned(
 void ScriptingVM::setInputString(
     int selfRef,
     const char* name,
+    ScriptedObject*,
     const char* value)
 {
   lua_State* L = m_state;
   rive_lua_pushRef(L, selfRef);
   lua_pushstring(L, value);
+  lua_setfield(L, -2, name);
+  rive_lua_pop(L, 1);
+}
+
+void ScriptingVM::setInputNodeRef(
+    int selfRef,
+    const char* name,
+    ScriptedObject* object,
+    uint32_t id)
+{
+  lua_State* L = m_state;
+  rcp<ScriptedObjectLease> lease;
+  if (object != nullptr && object->m_contextPtr != nullptr)
+  {
+    lease = object->m_contextPtr->lease();
+  }
+  rive_lua_pushRef(L, selfRef);
+  lua_newrive<ScriptedNodeRef>(L, L, std::move(lease), id);
   lua_setfield(L, -2, name);
   rive_lua_pop(L, 1);
 }
@@ -978,6 +1041,7 @@ void ScriptingVM::setInputArtboard(
 void ScriptingVM::setInputViewModel(
     int selfRef,
     const char* name,
+    ScriptedObject*,
     ViewModelInstanceValue* value)
 {
   lua_State* L = m_state;

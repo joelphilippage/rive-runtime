@@ -5,6 +5,7 @@
 #pragma once
 
 #include "rive/object_stream.hpp"
+#include "rive/file.hpp"
 #include "rive/input/focusable.hpp"
 #include "rive/refcnt.hpp"
 #include "rive/math/vec2d.hpp"
@@ -18,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -41,7 +43,6 @@ namespace rive
 {
 enum class Direction : uint8_t;
 class Factory;
-class File;
 class ArtboardInstance;
 class StateMachineInstance;
 class CommandServer;
@@ -300,6 +301,13 @@ public:
     {}
   };
 
+  // The names of an artboard's default view model and its default instance.
+  struct DefaultViewModelInfo
+  {
+    std::string viewModelName;
+    std::string instanceName;
+  };
+
   class ArtboardListener
       : public CommandQueue::ListenerBase<ArtboardListener, ArtboardHandle>
   {
@@ -310,11 +318,16 @@ public:
         std::string error)
     {}
 
+    /**
+     * Called with the answer to requestDefaultViewModelInfo.
+     *
+     * @param info The default view model and instance names, or std::nullopt
+     * if the artboard has no default view model.
+     */
     virtual void onDefaultViewModelInfoReceived(
         const ArtboardHandle,
         uint64_t requestId,
-        std::string viewModelName,
-        std::string instanceName)
+        std::optional<DefaultViewModelInfo> info)
     {}
 
     virtual void onArtboardDeleted(const ArtboardHandle, uint64_t requestId) {}
@@ -550,15 +563,31 @@ public:
   CommandQueue();
   ~CommandQueue();
 
+  /**
+   * Queues a file import with a decoding policy fixed for that file.
+   *
+   * Deferred decoding keeps copies of eligible artboard, animation, and view
+   * model instance bodies until first use on the command server thread. The
+   * default artboard still decodes at import. Files with different decoding
+   * policies can share the same queue.
+   *
+   * @param rivBytes The exported file bytes, owned by the queued command.
+   * @param listener Optional listener for file responses.
+   * @param requestId Identifier returned with the load response.
+   * @param scriptingContextFactory Optional per-file scripting context factory
+   * in builds with scripting enabled.
+   * @param importOptions Import settings copied into the queued command.
+   * Defaults to eager decoding.
+   * @return The handle reserved for the file before its import completes.
+   */
   FileHandle loadFile(
       std::vector<uint8_t> rivBytes,
       FileListener* listener = nullptr,
-      uint64_t requestId = 0
+      uint64_t requestId = 0,
 #ifdef WITH_RIVE_SCRIPTING
-      ,
-      ScriptingContextFactory scriptingContextFactory = nullptr
+      ScriptingContextFactory scriptingContextFactory = nullptr,
 #endif
-  );
+      FileImportOptions importOptions = {});
 
   void deleteFile(FileHandle, uint64_t requestId = 0);
 
@@ -654,11 +683,32 @@ public:
    */
   void removeGlobalAudioAsset(std::string name, uint64_t requestId = 0);
 
+  /**
+   * Instantiates the artboard with the given name from a loaded file.
+   *
+   * On success, the file's listener receives onArtboardInstantiated. If the
+   * file has no artboard with that name, or the artboard's deferred body
+   * failed to decode (see FileImportOptions::deferDecoding), the file's
+   * listener receives onFileError instead and no artboard is created: the
+   * returned handle refers to nothing. [listener] stays registered under that
+   * handle until it is destroyed, which unregisters it; with no artboard to
+   * delete, nothing else releases it.
+   *
+   * @param name The artboard's name, or empty for the default artboard.
+   * @param listener The listener for the artboard's own messages.
+   * @param requestId The request identifier.
+   * @return The artboard's handle, valid once onArtboardInstantiated
+   * confirms it.
+   */
   ArtboardHandle instantiateArtboardNamed(
       FileHandle,
       std::string name,
       ArtboardListener* listener = nullptr,
       uint64_t requestId = 0);
+  /**
+   * Instantiates the file's default artboard. Reports failure as
+   * instantiateArtboardNamed does.
+   */
   ArtboardHandle instantiateDefaultArtboard(
       FileHandle fileHandle,
       ArtboardListener* listener = nullptr,
@@ -712,7 +762,7 @@ public:
   {
     return instantiateViewModelInstanceNamed(
         fileHandle,
-        viewModelName,
+        std::move(viewModelName),
         "",
         listener,
         requestId);

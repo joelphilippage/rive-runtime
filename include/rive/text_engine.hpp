@@ -46,6 +46,7 @@ enum class TextTrimTop : uint8_t
   none = 0, // No trim: box top stays at the font ascent.
   cap = 1,  // Box top at the cap-height line.
   ex = 2,   // Box top at the x-height line.
+  ink = 3,  // Box top at the highest glyph outline on the first line.
 };
 
 // Bottom edge the vertical bounding box is trimmed to.
@@ -54,6 +55,7 @@ enum class TextTrimBottom : uint8_t
   none = 0,       // No trim: box bottom stays at the font descent.
   alphabetic = 1, // Box bottom at the baseline.
   text = 2,       // Box bottom at the text (natural descent) line.
+  ink = 3,        // Box bottom at the lowest glyph outline on the last line.
 };
 
 // Text::verticalTrimValue packs an independent top and bottom trim edge so new
@@ -95,12 +97,16 @@ enum class TextDirection : uint8_t
   rtl = 1
 };
 
-// The alignment of each word wrapped line in a paragraph.
+// The alignment of each word wrapped line in a paragraph. A justified line
+// widens its whitespace to fill the width (see OrderedLine::justify); a line
+// that doesn't (a paragraph's last, or one with no whitespace) starts where
+// its paragraph's direction starts.
 enum class TextAlign : uint8_t
 {
   left = 0,
   right = 1,
-  center = 2
+  center = 2,
+  justify = 3
 };
 
 // The wrap mode.
@@ -177,17 +183,24 @@ struct GlyphLine
       float width,
       TextWordBreak wordBreak = TextWordBreak::breakWord);
 
-  // Compute values for top/baseline/bottom per line
+  // Compute values for top/baseline/bottom per line. direction is the
+  // paragraph's, where a justified paragraph's lines start.
   static void ComputeLineSpacing(
       bool isFirstLine,
       Span<GlyphLine>,
       Span<const GlyphRun>,
       float width,
-      TextAlign align);
+      TextAlign align,
+      TextDirection direction = TextDirection::ltr);
 
   static float ComputeMaxWidth(
       Span<GlyphLine> lines,
       Span<const GlyphRun> runs);
+
+#ifdef TESTING
+  // How many paragraphs BreakLines has broken.
+  static std::atomic<uint64_t> sm_breakCount;
+#endif
 };
 
 // A paragraph represents of set of runs that flow in a specific direction. The
@@ -218,6 +231,14 @@ public:
     // ascent when the font does not provide the metric.
     float capHeight = 0.0f;
     float xHeight = 0.0f;
+    // Underline and strikeout strokes. Positions are the distance from the
+    // baseline to the TOP of the stroke (y down, so an underline is
+    // positive), as the post and OS/2 tables define them. Fonts without the
+    // tables get fallbacks, so the thicknesses are always positive.
+    float underlinePosition = 0.0f;
+    float underlineThickness = 0.0f;
+    float strikeoutPosition = 0.0f;
+    float strikeoutThickness = 0.0f;
   };
 
   const LineMetrics& lineMetrics() const { return m_lineMetrics; }
@@ -229,6 +250,26 @@ public:
   float capHeight(float size) const { return m_lineMetrics.capHeight * size; }
 
   float xHeight(float size) const { return m_lineMetrics.xHeight * size; }
+
+  float underlinePosition(float size) const
+  {
+    return m_lineMetrics.underlinePosition * size;
+  }
+
+  float underlineThickness(float size) const
+  {
+    return m_lineMetrics.underlineThickness * size;
+  }
+
+  float strikeoutPosition(float size) const
+  {
+    return m_lineMetrics.strikeoutPosition * size;
+  }
+
+  float strikeoutThickness(float size) const
+  {
+    return m_lineMetrics.strikeoutThickness * size;
+  }
 
   // Variable axis available for the font.
   struct Axis
@@ -320,6 +361,21 @@ public:
   // relative to (0,0) with the typographic baseline at y = 0.
   //
   virtual RawPath getPath(GlyphID) const = 0;
+
+  // Vertical extent of a glyph's outline at a font size of 1, stored like
+  // ascent (up is -Y): top is its highest point and bottom its lowest.
+  // Kept POD (no member initializers) so bindings can return it by value
+  // across C linkage; {} is empty.
+  struct InkExtents
+  {
+    float top, bottom;
+    // A glyph that draws nothing, like a space.
+    bool empty() const { return top >= bottom; }
+  };
+
+  // The base measures getPath, so a font with a cheaper source of glyph
+  // bounds should override it.
+  virtual InkExtents glyphInkExtents(GlyphID) const;
 
   // The same path as getPath, lent instead of copied. It stays valid until
   // the next glyphPath or getPath on this font, either of which may replace
@@ -413,9 +469,16 @@ public:
       int textDirectionFlag = -1) const;
 
   // If the platform can supply fallback font(s), set this function pointer.
-  // It will be called with a span of unichars, and the platform attempts to
-  // return a font that can draw (at least some of) them. If no font is
-  // available just return nullptr.
+  // It is called when a run's font can't draw a cluster (a character plus
+  // the marks and selectors that go with it, like a keycap's "1", U+FE0F and
+  // U+20E3), with the first codepoint in it the font has no glyph for, and
+  // that font. The platform attempts to return a font that can draw that
+  // cluster, which is then shaped whole in it. If that font can't draw it
+  // either, the proc is asked again from that font with fallbackIndex one
+  // higher. If no font is available just return nullptr. A chain also ends
+  // when the proc returns a font it already fell back from, or after
+  // kMaxFallbacks fonts. Each cluster is asked for on its own; neighbors
+  // given the same font are shaped together.
 
   using FallbackProc = rive::rcp<rive::Font> (*)(
       const rive::Unichar missing,
@@ -443,12 +506,22 @@ public:
     // host's own idea of the language (a hint it was configured with) can
     // reasonably come before the system ones.
     bool hasTextLanguage;
+    // The whole cluster missing is in, so a host can tell sequences apart:
+    // a keycap ("1", U+FE0F, U+20E3) or a ZWJ emoji sequence wants an emoji
+    // font even where a text font has its first codepoint. The U+FE0F
+    // (emoji presentation) check asks too, with a cluster the font can draw
+    // and its first codepoint as missing, and falls back if the font
+    // returned has color glyphs.
+    Span<const Unichar> cluster;
+    /// Weight of the original run font, preserved across fallback attempts.
+    uint16_t startingWeight;
   };
   using FallbackRequestProc =
       rive::rcp<rive::Font> (*)(const FallbackRequest& request);
   // Preferred over gFallbackProc when both are set.
   static FallbackRequestProc gFallbackRequestProc;
   static bool gFallbackProcEnabled;
+  static constexpr uint32_t kMaxFallbacks = 32;
   static constexpr unsigned kRegularWeight = 400;
 
   // Changes whenever fallback fonts may be picked differently than before:
@@ -721,9 +794,45 @@ public:
 
   const GlyphLine& glyphLine() const { return *m_glyphLine; }
   // Where the line's first visual glyph starts. Matches glyphLine().startX
-  // unless an ellipsis changed the line's width.
+  // unless an ellipsis changed the line's width or justify stretched it.
   float startX() const { return m_startX; }
+
+  // Stretches the line to width by widening each of its whitespace glyphs
+  // (read from text, which the glyphs' textIndices index) by the same gap,
+  // and starts it at 0. A line with no whitespace, or no room to grow,
+  // stays as it is.
+  void justify(Span<const Unichar> text, float width);
+  // What justify adds to each whitespace glyph, 0 when it didn't.
+  float justifyGap() const { return m_justifyGap; }
+  // Points a justified line at its text again, after an edit moved or
+  // reallocated it. The line's runs are its own, and their text indices
+  // already follow the edit.
+  void justifiedText(Span<const Unichar> text)
+  {
+    if (m_justifyGap != 0.0f)
+    {
+      m_text = text;
+    }
+  }
+  // A glyph's advance as this line places it: the shaped advance, plus the
+  // justify gap for whitespace. Everything walking a line's glyphs to place
+  // them adds these, not the run's advances.
+  float advance(const GlyphRun& run, uint32_t glyphIndex) const
+  {
+    float value = run.advances[glyphIndex];
+    if (m_justifyGap != 0.0f)
+    {
+      uint32_t textIndex = run.textIndices[glyphIndex];
+      if (textIndex < m_text.size() && isWhiteSpace(m_text[textIndex]))
+      {
+        value += m_justifyGap;
+      }
+    }
+    return value;
+  }
   float y() const { return m_y; }
+  void y(float value) { m_y = value; }
+  float top() const;
   float bottom() const;
 
   // An empty line holds only the line break that ends it, which belongs to
@@ -733,6 +842,9 @@ public:
   // by the break's own glyph, as iterating can't reach it: an empty right to
   // left line begins at the glyph before.
   bool emptyLineCodePointIndex(uint32_t& outIndex) const;
+  // The line's first code point in text order, which only grows from one
+  // line to the next. False for a line starting where a run ends.
+  bool startCodePointIndex(uint32_t& outIndex) const;
 
   uint32_t firstCodePointIndex(const GlyphLookup& glyphLookup) const;
   uint32_t lastCodePointIndex(const GlyphLookup& glyphLookup) const;
@@ -749,6 +861,9 @@ private:
   const GlyphLine* m_glyphLine;
   float m_startX;
   float m_y;
+  float m_justifyGap = 0.0f;
+  // The text justify read whitespace from; empty unless it stretched.
+  Span<const Unichar> m_text;
 
 public:
   const GlyphRun* lastRun() const { return m_runs.back(); }

@@ -101,6 +101,7 @@ bool operator==(const std::vector<t>& left, const std::vector<t>& right)
 }
 
 #include "catch.hpp"
+#include "malformed_deferred_artboard.hpp"
 #include <rive/assets/audio_asset.hpp>
 #include <rive/assets/blob_asset.hpp>
 #include <rive/assets/file_asset.hpp>
@@ -163,6 +164,163 @@ TEST_CASE("POD Stream RCP", "[PODStream]")
   rcp<TestPODStream> t4;
   stream >> t4;
   CHECK(t4.get() == nullptr);
+}
+
+TEST_CASE("file decoding policy is per load", "[CommandQueue]")
+{
+  std::ifstream stream("assets/two_artboards.riv", std::ios::binary);
+  std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(stream), {});
+  REQUIRE(!bytes.empty());
+
+  auto commandQueue = make_rcp<CommandQueue>();
+  const bool deferDefaultArtboard = GENERATE(false, true);
+  FileImportOptions options;
+  options.deferDecoding = true;
+  options.testing_deferDefaultArtboard = deferDefaultArtboard;
+
+  FileHandle defaultFile = commandQueue->loadFile(bytes);
+  FileHandle deferredFile = commandQueue->loadFile(
+      bytes,
+      nullptr,
+      1,
+#ifdef WITH_RIVE_SCRIPTING
+      nullptr,
+#endif
+      options);
+  // Change the caller's options before the server starts to verify snapshot
+  // ownership.
+  options = {};
+  FileHandle eagerFile = commandQueue->loadFile(
+      bytes,
+      nullptr,
+      2,
+#ifdef WITH_RIVE_SCRIPTING
+      nullptr,
+#endif
+      options);
+
+  std::thread serverThread(server_thread, commandQueue);
+
+  commandQueue->runOnce([=](CommandServer* server) {
+    for (auto handle : {defaultFile, deferredFile, eagerFile})
+    {
+      auto file = server->getFile(handle);
+      CHECK(file != nullptr);
+      if (file == nullptr)
+        continue;
+      CHECK(file->artboardCount() == 2);
+      if (file->artboardCount() != 2)
+        continue;
+      CHECK(file->artboardHeader(1)->name() == "One");
+      CHECK(
+          file->artboardHeader(0)->hasDeferredBody() ==
+          (handle == deferredFile && deferDefaultArtboard));
+      CHECK(
+          file->artboardHeader(1)->hasDeferredBody() ==
+          (handle == deferredFile));
+    }
+  });
+
+  // Instancing consumes only this file's deferred body, on the server thread.
+  ArtboardHandle artboard = commandQueue->instantiateArtboardNamed(
+      deferredFile,
+      "One");
+  commandQueue->runOnce([=](CommandServer* server) {
+    auto instance = server->getArtboardInstance(artboard);
+    CHECK(instance != nullptr);
+    if (instance != nullptr)
+      CHECK(instance->name() == "One");
+    auto file = server->getFile(deferredFile);
+    if (file != nullptr && file->artboardCount() == 2)
+      CHECK_FALSE(file->artboardHeader(1)->hasDeferredBody());
+  });
+
+  commandQueue->deleteArtboard(artboard);
+  commandQueue->deleteFile(defaultFile);
+  commandQueue->deleteFile(deferredFile);
+  commandQueue->deleteFile(eagerFile);
+  commandQueue->disconnect();
+  serverThread.join();
+}
+
+// Records which artboard requests a file answered with an artboard and which
+// with an error.
+class TestArtboardOutcomeListener : public CommandQueue::FileListener
+{
+public:
+  void onArtboardInstantiated(
+      const FileHandle,
+      uint64_t requestId,
+      ArtboardHandle) override
+  {
+    m_instantiatedRequestIds.push_back(requestId);
+  }
+
+  void onFileError(const FileHandle, uint64_t requestId, std::string) override
+  {
+    m_errorRequestIds.push_back(requestId);
+  }
+
+  std::vector<uint64_t> m_instantiatedRequestIds;
+  std::vector<uint64_t> m_errorRequestIds;
+};
+
+TEST_CASE(
+    "an artboard that fails to decode reports a file error",
+    "[CommandQueue]")
+{
+  auto commandQueue = make_rcp<CommandQueue>();
+  std::thread serverThread(server_thread, commandQueue);
+
+  TestArtboardOutcomeListener listener;
+  FileImportOptions options;
+  options.deferDecoding = true;
+  FileHandle file = commandQueue->loadFile(
+      lazy_decode_test::meshWithoutIndices(),
+      &listener,
+      1,
+#ifdef WITH_RIVE_SCRIPTING
+      nullptr,
+#endif
+      options);
+
+  // "first" nests "second", whose deferred body fails to decode. The host
+  // still instances, with its nested artboard empty.
+  ArtboardHandle first = commandQueue->instantiateArtboardNamed(
+      file,
+      "first",
+      nullptr,
+      2);
+  // "second" itself is reported as an error rather than an empty artboard,
+  // and again on every later request.
+  ArtboardHandle second = commandQueue->instantiateArtboardNamed(
+      file,
+      "second",
+      nullptr,
+      3);
+  ArtboardHandle secondAgain = commandQueue->instantiateArtboardNamed(
+      file,
+      "second",
+      nullptr,
+      4);
+
+  commandQueue->runOnce([=](CommandServer* server) {
+    CHECK(server->getArtboardInstance(first) != nullptr);
+    // A failed artboard is never stored.
+    CHECK(server->getArtboardInstance(second) == nullptr);
+    CHECK(server->getArtboardInstance(secondAgain) == nullptr);
+  });
+
+  wait_for_server(commandQueue.get());
+  commandQueue->processMessages();
+
+  CHECK(listener.m_instantiatedRequestIds == std::vector<uint64_t>{2});
+  CHECK(listener.m_errorRequestIds == std::vector<uint64_t>{3, 4});
+
+  commandQueue->deleteArtboard(first);
+  commandQueue->deleteFile(file);
+  commandQueue->disconnect();
+  serverThread.join();
 }
 
 TEST_CASE("artboard management", "[CommandQueue]")
@@ -4893,27 +5051,26 @@ public:
     CHECK(m_hasErrorCallback == false);
     CHECK(requestId == m_requestId);
     CHECK(handle == m_handle);
+    m_error = std::move(error);
     m_hasErrorCallback = true;
   }
 
   virtual void onDefaultViewModelInfoReceived(
       const ArtboardHandle handle,
       uint64_t requestId,
-      std::string viewModelName,
-      std::string viewModelInstanceName) override
+      std::optional<CommandQueue::DefaultViewModelInfo> info) override
   {
     CHECK(requestId == m_requestId);
     CHECK(handle == m_handle);
-    CHECK(viewModelName == m_expectedViewModel);
-    CHECK(viewModelInstanceName == m_expectedViewModelInstance);
 
+    m_info = std::move(info);
     m_hasCallback = true;
   }
 
   uint64_t m_requestId;
   ArtboardHandle m_handle;
-  std::string m_expectedViewModel = "Test All";
-  std::string m_expectedViewModelInstance = "Test Default";
+  std::optional<CommandQueue::DefaultViewModelInfo> m_info;
+  std::string m_error;
   bool m_hasCallback = false;
   bool m_hasErrorCallback = false;
 };
@@ -4947,6 +5104,9 @@ TEST_CASE("requestDefaultViewModel", "[CommandQueue]")
 
   CHECK(artboardListener.m_hasCallback);
   CHECK(!artboardListener.m_hasErrorCallback);
+  REQUIRE(artboardListener.m_info.has_value());
+  CHECK(artboardListener.m_info->viewModelName == "Test All");
+  CHECK(artboardListener.m_info->instanceName == "Test Default");
 
   FileHandle badFile = commandQueue->loadFile(
       std::vector<uint8_t>(100 * 1024, 0));
@@ -4983,6 +5143,12 @@ TEST_CASE("requestDefaultViewModel", "[CommandQueue]")
   noViewModelListener.m_handle = commandQueue->instantiateDefaultArtboard(
       noViewModelFile,
       &noViewModelListener);
+  noViewModelListener.m_requestId = 0x41;
+
+  TestArtboardDefaultViewModelListener globalListener;
+  globalListener.m_handle = noViewModelListener.m_handle;
+  globalListener.m_requestId = noViewModelListener.m_requestId;
+  commandQueue->setGlobalArtboardListener(&globalListener);
 
   commandQueue->requestDefaultViewModelInfo(
       noViewModelListener.m_handle,
@@ -4993,7 +5159,55 @@ TEST_CASE("requestDefaultViewModel", "[CommandQueue]")
 
   commandQueue->processMessages();
 
-  CHECK(artboardListener.m_hasErrorCallback);
+  CHECK(noViewModelListener.m_hasCallback);
+  CHECK(!noViewModelListener.m_hasErrorCallback);
+  CHECK(!noViewModelListener.m_info.has_value());
+  CHECK(globalListener.m_hasCallback);
+  CHECK(!globalListener.m_hasErrorCallback);
+  CHECK(!globalListener.m_info.has_value());
+
+  commandQueue->setGlobalArtboardListener(nullptr);
+  commandQueue->disconnect();
+  serverThread.join();
+}
+
+TEST_CASE(
+    "requestDefaultViewModel reports a view model missing from the file",
+    "[CommandQueue]")
+{
+  auto commandQueue = make_rcp<CommandQueue>();
+  std::thread serverThread(server_thread, commandQueue);
+
+  std::ifstream stream("assets/data_bind_test_cmdq.riv", std::ios::binary);
+  FileHandle file = commandQueue->loadFile(
+      std::vector<uint8_t>(std::istreambuf_iterator<char>(stream), {}));
+
+  TestArtboardDefaultViewModelListener listener;
+  listener.m_handle = commandQueue->instantiateArtboardNamed(
+      file,
+      "Test Artboard",
+      &listener);
+  listener.m_requestId = 0x42;
+
+  // Point the artboard at a view model the file doesn't have.
+  commandQueue->runOnce([handle = listener.m_handle](CommandServer* server) {
+    server->getArtboardInstance(handle)->viewModelId(999);
+  });
+  commandQueue->requestDefaultViewModelInfo(
+      listener.m_handle,
+      file,
+      listener.m_requestId);
+
+  wait_for_server(commandQueue.get());
+
+  commandQueue->processMessages();
+
+  CHECK(listener.m_hasErrorCallback);
+  CHECK(
+      listener.m_error ==
+      "Could not find default view model for artboard when getting default "
+      "view model info");
+  CHECK(!listener.m_hasCallback);
 
   commandQueue->disconnect();
   serverThread.join();
@@ -6383,14 +6597,22 @@ public:
       11,
       std::vector<std::string>,
       stateMachineNames);
-  DEFINE_TEST_CALLBACK_TWO_PARAM(
-      onDefaultViewModelInfoReceived,
-      ArtboardHandle,
-      20,
-      std::string,
-      viewModelName,
-      std::string,
-      instanceName);
+  bool m_onDefaultViewModelInfoReceivedWasCalled = false;
+  virtual void onDefaultViewModelInfoReceived(
+      const ArtboardHandle handle,
+      uint64_t requestId,
+      std::optional<CommandQueue::DefaultViewModelInfo> info) override
+  {
+    CHECK(handle == m_handle);
+    CHECK(requestId == 20);
+    CHECK(info.has_value());
+    if (info)
+    {
+      CHECK(info->viewModelName == m_viewModelName);
+      CHECK(info->instanceName == m_instanceName);
+    }
+    m_onDefaultViewModelInfoReceivedWasCalled = true;
+  }
 
   ArtboardHandle m_handle;
   StateMachineHandle m_stateMachineHandle;
@@ -6574,6 +6796,7 @@ TEST_CASE("global Listener", "[CommandQueue]")
   CHECK_CALLBACK(globalArtboardListener, onArtboardDeleted);
   CHECK_CALLBACK(globalArtboardListener, onStateMachineInstantiated);
   CHECK_CALLBACK(globalArtboardListener, onStateMachinesListed);
+  CHECK_CALLBACK(globalArtboardListener, onDefaultViewModelInfoReceived);
 
   CHECK_CALLBACK(globalFileListener, onFileDeleted);
   CHECK_CALLBACK(globalFileListener, onFileLoaded);

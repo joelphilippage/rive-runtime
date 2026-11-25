@@ -50,8 +50,8 @@
 // into the tessellation texture. So these flags have to live above the entire
 // tessellation range. Hence a shift of 28 and not 16.
 #define VERTEX_FLAGS_SHIFT 28
-#define VERTEX_FLAGS_MASK (~((1u << VERTEX_FLAGS_SHIFT) - 1))
 #define VERTEX_IDX_MASK ((1 << VERTEX_FLAGS_SHIFT) - 1)
+#define VERTEX_FLAGS_MASK (~VERTEX_IDX_MASK)
 #define VERTEX_FLAG_DISABLE_COLOR_WRITE (0x1 << VERTEX_FLAGS_SHIFT)
 #define VERTEX_FLAG_OUTER_CUBIC_FILL (0x2 << VERTEX_FLAGS_SHIFT)
 // Strokes alias the outerCubic bit bc stroke vs. fill is decided by spec const.
@@ -94,13 +94,13 @@
 // Width to use for a texture that emulates a storage buffer.
 //
 // Minimize width since the texture needs to be updated in entire rows from the
-// resource buffer. The paintAuxBuffer is the bottleneck here, it is large
-// enough that we need a width of 256 for all of the values to sit within the
-// minimum-required texture height of 2048. If not for that, a width of 128
-// would be sufficient (as paths and contours just store 16-bit indices).
-#define STORAGE_TEXTURE_WIDTH 256
-#define STORAGE_TEXTURE_SHIFT_Y 8
-#define STORAGE_TEXTURE_MASK_X 0xffu
+// resource buffer. The virtualPatchBuffer is the bottleneck here: a flush can
+// write one record per midpointFan patch for each of its 2 passes, which needs
+// a width of 512 to sit within the minimum-required texture height of 2048.
+// (See the static_asserts in render_context.cpp.)
+#define STORAGE_TEXTURE_WIDTH 512
+#define STORAGE_TEXTURE_SHIFT_Y 9
+#define STORAGE_TEXTURE_MASK_X 0x1ffu
 
 // Flags that state whether/how we need to render solid-color borders to the
 // left and/or right side of a GradientSpan. (Borders of complex gradients
@@ -118,50 +118,93 @@
 // strip of up to 5 points: [p0, p1, p3, p2, joinTangent]. This is used to
 // reduce draws and pipeline transitions by squeezing in triangles that don't
 // otherwise need special state or shading logic.
-#define RETROFIT_TRI_STRIP_CONTOUR_FLAG (1u << 31u)
+#define TESS_FLAG_RETROFIT_TRI_STRIP (1u << 31u)
 
-// Skip bit 30 in the contour flags so that it's always 0. This ensures we never
-// generate special NaN/Inf floating point values in contourIDWithFlags, which
-// may confuse the driver.
-#define NEVER_USED_CONTOUR_FLAG (1u << 30u)
+// These mark boundaries between contours in the tessellation texture. The CPU
+// sets them coarsely on entire boundary segments; the tessellator narrows them
+// to the single boundary spoke, and swaps them in the case of mirrored
+// contours.
+#define TESS_FLAG_FIRST_IN_MEMORY (1u << 30u)
+#define TESS_FLAG_LAST_IN_MEMORY (1u << 29u)
 
 // Tells the tessellation shader to re-run Wang's formula on the given curve,
 // figure out how many segments it actually needs, and make any excess segments
 // degenerate by co-locating their vertices at T=0. (Used on the "outerCurve"
 // patches that are drawn with interior triangulations.)
-#define CULL_EXCESS_TESSELLATION_SEGMENTS_CONTOUR_FLAG (1u << 29u)
+#define TESS_FLAG_CULL_EXCESS_TESSELLATION_SEGMENTS (1u << 28u)
 
 // Flags for specifying the join type.
-#define JOIN_TYPE_MASK (7u << 26u)
-#define MITER_CLIP_JOIN_CONTOUR_FLAG (6u << 26u)
-#define MITER_REVERT_JOIN_CONTOUR_FLAG (5u << 26u)
-#define BEVEL_JOIN_CONTOUR_FLAG (4u << 26u)
-#define ROUND_JOIN_CONTOUR_FLAG (3u << 26u)
-#define CUSP_JOIN_CONTOUR_FLAG (2u << 26u)
-#define FEATHER_JOIN_CONTOUR_FLAG (1u << 26u)
+#define TESS_MASK_JOIN_TYPE (7u << 25u)
+#define TESS_FLAG_MITER_CLIP_JOIN (6u << 25u)
+#define TESS_FLAG_MITER_REVERT_JOIN (5u << 25u)
+#define TESS_FLAG_BEVEL_JOIN (4u << 25u)
+#define TESS_FLAG_ROUND_JOIN (3u << 25u)
+#define TESS_FLAG_CUSP_JOIN (2u << 25u)
+#define TESS_FLAG_FEATHER_JOIN (1u << 25u)
 
 // When a join is being used to emulate a stroke cap, the shader emits
 // additional vertices at T=0 and T=1 for round joins, and changes the miter
 // limit to 1 for miter-clip joins.
-#define EMULATED_STROKE_CAP_CONTOUR_FLAG (1u << 25u)
+#define TESS_FLAG_EMULATED_STROKE_CAP (1u << 24u)
 
 // Flip the sign on interpolated fragment coverage for fills. Ignored on
 // strokes. This is used when reversing the winding direction of a path.
-#define NEGATE_PATH_FILL_COVERAGE_FLAG (1u << 24u)
+#define TESS_FLAG_NEGATE_FILL_COVERAGE (1u << 23u)
 
-// Internal contour flags.
-#define MIRRORED_CONTOUR_CONTOUR_FLAG (1u << 23u)
-#define JOIN_TANGENT_0_CONTOUR_FLAG (1u << 22u)
-#define JOIN_TANGENT_INNER_CONTOUR_FLAG (1u << 21u)
-#define LEFT_JOIN_CONTOUR_FLAG (1u << 20u)
-#define RIGHT_JOIN_CONTOUR_FLAG (1u << 19u)
+// Internal tessellation flags.
+#define TESS_FLAG_MIRRORED (1u << 22u)
+#define TESS_FLAG_JOIN_TANGENT_0 (1u << 21u)
+#define TESS_FLAG_JOIN_TANGENT_INNER (1u << 20u)
+#define TESS_FLAG_LEFT_JOIN (1u << 19u)
+#define TESS_FLAG_RIGHT_JOIN (1u << 18u)
+
+// The draw's paint matrix is left-handed. (depthStencil strokes use this to
+// flip their outset so triangles remain clockwise.)
+#define TESS_FLAG_NEGATIVE_DETERMINANT (1u << 17u)
+
+// The depthStencil TESS_FLAG inputs and outputs alias each other because we ran
+// out of bits. This mask defines the input-only bits that the tessellator
+// clears and reuses for the TESS_FLAG_DS_OUT outputs below.
+#define TESS_MASK_DS_INPUT_ONLY                                                \
+  (TESS_FLAG_CULL_EXCESS_TESSELLATION_SEGMENTS | TESS_MASK_JOIN_TYPE |         \
+   TESS_FLAG_EMULATED_STROKE_CAP)
+
+// This pair of bits selects which 45 degree screen-space corner inkbleed AA
+// outsets into. (Named after their input aliases. See TESS_MASK_DS_INPUT_ONLY.)
+#define TESS_FLAG_DS_OUT_AA_LEFT TESS_FLAG_BEVEL_JOIN
+#define TESS_FLAG_DS_OUT_AA_UP TESS_FLAG_CUSP_JOIN
+
+// Special case for MSAA bevels to bleed out by 1/2px in order to visually match
+// other modes. (Named after its input alias. See TESS_MASK_DS_INPUT_ONLY.)
+#define TESS_FLAG_DS_OUT_MSAA_BEVEL TESS_FLAG_FEATHER_JOIN
+
+// The "shrinkbleed" inset for strokes collapsed this spoke onto the centerline,
+// so instead of outset, the spoke's tessData (.z) has a coverage multiplier.
+#define TESS_FLAG_DS_OUT_STROKE_COLLAPSED (1u << 16u)
+
 #define CONTOUR_ID_MASK 0xffffu
+
+// ContourData[0].z: [inkbleedComplement (8 bits) | unused (5 bits) |
+// outset/feather | stroke | closed | pathID (16 bits)].
+#define CONTOUR_PATH_ID_MASK 0xffffu
+
+// Fills are always closed. Strokes are closed if they end in a close verb.
+#define CONTOUR_FLAG_CLOSED (1u << 16u)
+
+// The contour belongs to a stroke, so ContourData[0].xy holds stroke data
+// instead of a midpoint.
+#define CONTOUR_FLAG_STROKE (1u << 17u)
+
+// The contour's path has a nonzero additionalOutset or featherRadius, so its
+// readers need to load them from ContourData[1].
+#define CONTOUR_FLAG_HAS_OUTSET_OR_FEATHER (1u << 18u)
+
+// How far to inset an inkbleed path (aka "shrinkbleed") to counteract the
+// thickening effect: (0xff - inkbleed), where 0xff => 1/2px.
+#define CONTOUR_INKBLEED_COMPLEMENT_SHIFT 24u
 
 // This is guaranteed to not collide with any path IDs being rendered.
 #define INVALID_PATH_ID .0
-
-// This is guaranteed to not collide with a neighboring contour ID.
-#define INVALID_CONTOUR_ID_WITH_FLAGS 0u
 
 // Says which part of the patch a vertex belongs to.
 #define STROKE_VERTEX 0
@@ -186,7 +229,6 @@
 #define PAINT_FLAG_EVEN_ODD_FILL 0x200u
 #define PAINT_FLAG_HAS_CLIP_RECT 0x400u
 #define PAINT_FLAG_HAS_IMAGE 0x800u
-#define PAINT_FLAG_LOAD_RADIUS_AND_OUTSET_PATH_DATA 0x8000u
 
 // PLS draw resources are either updated per flush or per draw. They go into set
 // 0 or set 1, depending on how often they are updated.
@@ -199,22 +241,21 @@
 #define FLUSH_UNIFORM_BUFFER_IDX 0
 #define DRAW_ARGUMENTS_UNIFORM_BUFFER_IDX 1
 #define PATH_BUFFER_IDX 2
-#define PAINT_AUX_BUFFER_IDX 3
-#define CONTOUR_BUFFER_IDX 4
+#define CONTOUR_BUFFER_IDX 3
 // Coverage buffer used in coverageAtomic mode.
-#define COVERAGE_BUFFER_IDX 5
-#define VIRTUAL_PATCH_BUFFER_IDX 6
-#define TESS_VERTEX_TEXTURE_IDX 7
-#define GRAD_TEXTURE_IDX 8
-#define GAUSSIAN_INTEGRAL_TEXTURE_IDX 9
-#define FEATHER_ATLAS_TEXTURE_IDX 10
-#define IMAGE_TEXTURE_IDX 11
-#define DST_COLOR_TEXTURE_IDX 12
-#define DEFAULT_BINDINGS_SET_SIZE 13
+#define COVERAGE_BUFFER_IDX 4
+#define VIRTUAL_PATCH_BUFFER_IDX 5
+#define TESS_VERTEX_TEXTURE_IDX 6
+#define GRAD_TEXTURE_IDX 7
+#define GAUSSIAN_INTEGRAL_TEXTURE_IDX 8
+#define FEATHER_ATLAS_TEXTURE_IDX 9
+#define IMAGE_TEXTURE_IDX 10
+#define DST_COLOR_TEXTURE_IDX 11
+#define DEFAULT_BINDINGS_SET_SIZE 12
 
 // WebGPU needs image sampler index as a separate value.
-#define WEBGPU_IMAGE_SAMPLER_IDX 13
-#define WEBGPU_BINDINGS_SET_SIZE 14
+#define WEBGPU_IMAGE_SAMPLER_IDX 12
+#define WEBGPU_BINDINGS_SET_SIZE 13
 
 // In Metal, vertex attributes just come in as buffers. Since we use up to 3
 // vertex attrib buffers, offset the Rive resources by 3 so they don't alias
@@ -402,8 +443,8 @@
 #define BUFFER_IMAGE_TILE_SIZE 32u
 #define BUFFER_IMAGE_TILE_SIZE_LOG2 5u
 
-// The paint aux data has a specific number of float32x4 elements in it
-#define PAINT_AUX_ENTRY_ELEMENT_COUNT 8u
+// PathData has a specific number of uint32x4 elements in it.
+#define PATH_DATA_ELEMENT_COUNT 9u
 
 #ifdef __cplusplus
   #if __cplusplus >= 201703

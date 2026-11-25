@@ -143,6 +143,7 @@ constexpr LuaAtomName atoms[] = {
     {"node", (int16_t)LuaAtoms::node},
     {"paint", (int16_t)LuaAtoms::paint},
     {"asPath", (int16_t)LuaAtoms::asPath},
+    {"worldBounds", (int16_t)LuaAtoms::worldBounds},
     {"asPaint", (int16_t)LuaAtoms::asPaint},
     {"addToPath", (int16_t)LuaAtoms::addToPath},
     {"positionAndTangent", (int16_t)LuaAtoms::positionAndTangent},
@@ -315,6 +316,10 @@ constexpr LuaAtomName atoms[] = {
     {"headers", (int16_t)LuaAtoms::headers},
     {"arrayBuffer", (int16_t)LuaAtoms::arrayBuffer},
     {"header", (int16_t)LuaAtoms::header},
+    {"body", (int16_t)LuaAtoms::body},
+    {"getReader", (int16_t)LuaAtoms::getReader},
+    {"locked", (int16_t)LuaAtoms::locked},
+    {"read", (int16_t)LuaAtoms::read},
     // Decoded Rive files
     {"decodeFile", (int16_t)LuaAtoms::decodeFile},
     {"artboardNames", (int16_t)LuaAtoms::artboardNames},
@@ -329,6 +334,8 @@ constexpr LuaAtomName atoms[] = {
     {"hitTest", (int16_t)LuaAtoms::hitTest},
     {"caret", (int16_t)LuaAtoms::caret},
     {"selectionRects", (int16_t)LuaAtoms::selectionRects},
+    {"drawLines", (int16_t)LuaAtoms::drawLines},
+    {"justify", (int16_t)LuaAtoms::justify},
     {"glyph", (int16_t)LuaAtoms::glyph},
     {"glyphs", (int16_t)LuaAtoms::glyphs},
     {"path", (int16_t)LuaAtoms::path},
@@ -395,6 +402,7 @@ constexpr LuaAtomName atoms[] = {
     {"pointerScroll", (int16_t)LuaAtoms::pointerScroll},
     {"keyboardEvent", (int16_t)LuaAtoms::keyboardEvent},
     {"textEvent", (int16_t)LuaAtoms::textEvent},
+    {"artboard", (int16_t)LuaAtoms::artboard},
 };
 
 constexpr size_t atomCount = std::size(atoms);

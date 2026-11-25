@@ -30,6 +30,28 @@ class ArtboardListMapRule;
 class ArtboardListDrawIndexDependent;
 class FocusManager;
 
+class ArtboardComponentList;
+
+// Backs a list's focus scope node, so focus traversal can ask the list about
+// the rows it hasn't built (see Focusable::revealFocusChild). It takes no
+// focus or input itself.
+class ArtboardComponentListFocusScope final : public Focusable
+{
+public:
+  ArtboardComponentListFocusScope(ArtboardComponentList* list) : m_list(list) {}
+  Artboard* focusableArtboard() const override;
+  bool keyInput(Key, KeyModifiers, bool, bool) override { return false; }
+  bool textInput(const std::string&) override { return false; }
+  void focused() override {}
+  void blurred() override {}
+  bool isEligibleForFocusTraversal() const override { return false; }
+  bool isFocusContent() const override { return false; }
+  bool revealFocusChild(FocusNode* child, bool begin) override;
+
+private:
+  ArtboardComponentList* m_list;
+};
+
 class ArtboardComponentList final : public ArtboardComponentListBase,
                                     public ArtboardHost,
                                     public AdvancingComponent,
@@ -66,6 +88,11 @@ public:
   int indexOfArtboardInstance(ArtboardInstance* instance) const;
   StateMachineInstance* stateMachineInstance(int index = 0);
   bool worldToLocal(Vec2D world, Vec2D* local, int index);
+  /// worldToLocal in two steps, for mapping one point into many rows: the
+  /// list's transform is the same for every row, so worldToList inverts it
+  /// once and listToLocal only takes off each row's offset.
+  bool worldToList(Vec2D world, Vec2D* list);
+  bool listToLocal(Vec2D list, Vec2D* local, int index);
   /// Where a pointer last was, in the space worldToLocal maps from, as the
   /// host passes it on to the rows. Forgotten once it exits.
   void notePointer(int pointerId, Vec2D position);
@@ -198,6 +225,10 @@ public:
       FocusManager* focusManager,
       rcp<FocusNode> hostParent);
   rcp<FocusNode> listScopeFocusNode() const { return m_listScopeFocusNode; }
+  /// Whether row is the focus row of an item this virtualized list hasn't
+  /// realized whose artboard can hold focus content. With begin, also
+  /// scrolls the item into the list's window.
+  bool revealFocusRow(FocusNode* row, bool begin);
   void removeListScopeFocusNode();
 
   /// Rebuilds the ordered-list cache when invalid (list, visibility, or
@@ -326,8 +357,17 @@ private:
       m_artboardOverridesMap;
   std::unordered_map<int, int> m_artboardMapRules;
 
-  // Synthetic scope that parents all list item focus subtrees; no Focusable.
+  // Synthetic scope that parents all list item focus subtrees. Backed by
+  // m_focusScope, only so traversal can reach the list.
   rcp<FocusNode> m_listScopeFocusNode = nullptr;
+  ArtboardComponentListFocusScope m_focusScope{this};
+  // Where revealFocusRow last found a row, as a walk asks about rows in
+  // order.
+  size_t m_revealRowHint = 0;
+  // Whether each row artboard asked about can hold focus content. A list
+  // shows a handful of artboards, so a few entries searched in order.
+  std::vector<std::pair<Artboard*, bool>> m_artboardFocusContent;
+  bool artboardMayHoldFocus(Artboard* source);
   // One structural row per list item index, direct child of
   // m_listScopeFocusNode.
   std::vector<rcp<FocusNode>> m_listRowFocusNodes;
@@ -338,7 +378,6 @@ private:
       const std::vector<rcp<ViewModelInstanceListItem>>& previousListItems,
       const std::vector<rcp<FocusNode>>& previousRowNodes);
   rcp<FocusNode> makeListRowFocusNode() const;
-  void reparentListRowsInScope(FocusManager* fm);
   // Whether the scope's children are exactly the rows, in order.
   bool listRowNodesInPlace() const;
   // Wires each realized row's state machine to the manager and builds the
@@ -427,6 +466,13 @@ public:
   static uint64_t sm_quietRowSkips;
   // Rows scanned for an artboard because the list repeats items.
   static uint32_t sm_rowScans;
+  // Item compares made matching focus rows to a changed list, across every
+  // list.
+  static uint64_t sm_focusRowCompares;
+  const std::vector<rcp<FocusNode>>& listRowFocusNodes() const
+  {
+    return m_listRowFocusNodes;
+  }
   // Lets a test run the same frames with and without quiet rows.
   static bool sm_quietRowsEnabled;
   // Whether a row that its machine's advance leaves quiet goes quiet then,

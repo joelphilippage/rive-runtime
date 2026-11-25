@@ -16,11 +16,12 @@
 // one contract and run against another links its imports to
 // nothing, so a build that carries this can be told apart from one
 // that predates a change to it.
-#define RIVE_BINDINGS_V1_CONTRACT "9aa6f0e244e2ba71"
+#define RIVE_BINDINGS_V1_CONTRACT "0077ed357bf97c34"
 
 // The bits rive_rt_features answers.
 #define RIVE_HOST_FEATURE_PARALLEL_CALLS (1u << 0)
 #define RIVE_HOST_FEATURE_IDENTITY (1u << 1)
+#define RIVE_HOST_FEATURE_HOST_ARTBOARD (1u << 2)
 
 #define RIVE_BINDING_IMPORT(module, name)                            \
     __attribute__((import_module(module), import_name(name)))
@@ -487,6 +488,22 @@ RIVE_BINDING_IMPORT("rive_artboard_v1", "drawable_string")
 uint32_t rive_artboard_drawable_string(uint32_t drawable, uint32_t key, char* out, uint32_t outCount);
 RIVE_BINDING_IMPORT("rive_artboard_v1", "drawable_properties")
 uint32_t rive_artboard_drawable_properties(uint32_t drawable, char* out, uint32_t outCount);
+RIVE_BINDING_IMPORT("rive_artboard_v1", "node_ref")
+uint32_t rive_artboard_node_ref(uint32_t object, uint32_t id, uint32_t type_key);
+RIVE_BINDING_IMPORT("rive_artboard_v1", "node_live")
+uint32_t rive_artboard_node_live(uint32_t node);
+RIVE_BINDING_IMPORT("rive_artboard_v1", "host_artboard")
+uint32_t rive_artboard_host_artboard(uint32_t object);
+RIVE_BINDING_IMPORT("rive_artboard_v1", "host_node")
+uint32_t rive_artboard_host_node(uint32_t object);
+RIVE_BINDING_IMPORT("rive_artboard_v1", "node_name")
+uint32_t rive_artboard_node_name(uint32_t node, char* out, uint32_t outCount);
+RIVE_BINDING_IMPORT("rive_artboard_v1", "node_find")
+uint32_t rive_artboard_node_find(uint32_t node, const char* name, uint32_t length);
+RIVE_BINDING_IMPORT("rive_artboard_v1", "node_artboard_metrics")
+void rive_artboard_node_artboard_metrics(uint32_t node, float* out, uint32_t outCount);
+RIVE_BINDING_IMPORT("rive_artboard_v1", "node_bounds")
+void rive_artboard_node_bounds(uint32_t node, uint32_t world, float* out, uint32_t outCount);
 
 // rive_audio_v1
 RIVE_BINDING_IMPORT("rive_audio_v1", "source")
@@ -787,6 +804,8 @@ RIVE_BINDING_IMPORT("rive_image_v1", "decode_cancel")
 void rive_image_decode_cancel(uint32_t token);
 RIVE_BINDING_IMPORT("rive_image_v1", "load")
 uint32_t rive_image_load(const uint8_t* bytes, uint32_t byteCount);
+RIVE_BINDING_IMPORT("rive_image_v1", "from_pixels")
+uint32_t rive_image_from_pixels(uint32_t width, uint32_t height, const uint8_t* pixels, uint32_t byteCount);
 
 // rive_font_v1
 RIVE_BINDING_IMPORT("rive_font_v1", "from_asset")
@@ -825,12 +844,16 @@ RIVE_BINDING_IMPORT("rive_text_v1", "release")
 void rive_text_release(uint32_t text);
 RIVE_BINDING_IMPORT("rive_text_v1", "append")
 void rive_text_append(uint32_t text, const char* chars, uint32_t length, uint32_t font, uint32_t paint, float size, float lineHeight, float letterSpacing, uint32_t foreground);
+RIVE_BINDING_IMPORT("rive_text_v1", "set_marks")
+void rive_text_set_marks(uint32_t text, uint32_t highlight, uint32_t underline, uint32_t strikethrough);
 RIVE_BINDING_IMPORT("rive_text_v1", "clear")
 void rive_text_clear(uint32_t text);
 RIVE_BINDING_IMPORT("rive_text_v1", "layout")
 void rive_text_layout(uint32_t text, const rive_text_layout_desc_v1* desc, uint32_t descByteCount);
 RIVE_BINDING_IMPORT("rive_text_v1", "draw")
 void rive_text_draw(uint32_t text, uint32_t renderer, uint32_t paint);
+RIVE_BINDING_IMPORT("rive_text_v1", "draw_lines")
+void rive_text_draw_lines(uint32_t text, uint32_t renderer, uint32_t first, uint32_t last, uint32_t paint);
 RIVE_BINDING_IMPORT("rive_text_v1", "bounds")
 void rive_text_bounds(uint32_t text, float* out, uint32_t outCount);
 RIVE_BINDING_IMPORT("rive_text_v1", "length")
@@ -895,10 +918,22 @@ RIVE_BINDING_IMPORT("rive_net_v1", "fetch")
 uint32_t rive_net_fetch(const uint8_t* request, uint32_t requestCount, uint32_t token);
 RIVE_BINDING_IMPORT("rive_net_v1", "fetch_cancel")
 void rive_net_fetch_cancel(uint32_t token);
+RIVE_BINDING_IMPORT("rive_net_v1", "body_read")
+uint32_t rive_net_body_read(uint32_t token);
+RIVE_BINDING_IMPORT("rive_net_v1", "body_take")
+uint32_t rive_net_body_take(uint32_t token, uint8_t* out, uint32_t outByteCount);
+RIVE_BINDING_IMPORT("rive_net_v1", "body_blob")
+uint32_t rive_net_body_blob(uint32_t token);
+RIVE_BINDING_IMPORT("rive_net_v1", "body_unwait")
+void rive_net_body_unwait(uint32_t token);
+RIVE_BINDING_IMPORT("rive_net_v1", "body_cancel")
+void rive_net_body_cancel(uint32_t token);
 
 // rive_file_v1
 RIVE_BINDING_IMPORT("rive_file_v1", "decode")
 uint32_t rive_file_decode(const uint8_t* bytes, uint32_t byteCount, uint32_t* statusOut, uint32_t statusCount);
+RIVE_BINDING_IMPORT("rive_file_v1", "decode_blob")
+uint32_t rive_file_decode_blob(uint32_t blob, uint32_t* statusOut, uint32_t statusCount);
 RIVE_BINDING_IMPORT("rive_file_v1", "release")
 void rive_file_release(uint32_t file);
 RIVE_BINDING_IMPORT("rive_file_v1", "artboard_count")
@@ -919,6 +954,8 @@ RIVE_BINDING_IMPORT("rive_file_v1", "bindable_equal")
 uint32_t rive_file_bindable_equal(uint32_t a, uint32_t b);
 RIVE_BINDING_IMPORT("rive_file_v1", "bindable_identity")
 uint32_t rive_file_bindable_identity(uint32_t bindable);
+RIVE_BINDING_IMPORT("rive_file_v1", "artboard")
+uint32_t rive_file_artboard(uint32_t file, const char* name, uint32_t nameLength, uint32_t useDefault);
 
 // rive_lanes_v1
 RIVE_BINDING_IMPORT("rive_lanes_v1", "start")

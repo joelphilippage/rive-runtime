@@ -158,8 +158,10 @@ public:
       ScriptDataResult* outResult) = 0;
 
   /// Listener protocol: self.performAction(self, invocation) when defined,
-  /// else legacy self.perform(self, pointerEvent).
-  virtual void callListenerPerform(
+  /// else legacy self.perform(self, pointerEvent). Returns the hit result
+  /// the script gave the pointer, key or text event it saw; none for other
+  /// kinds.
+  virtual HitResult callListenerPerform(
       ScriptedObject* object,
       int selfRef,
       const ListenerInvocation& invocation) = 0;
@@ -266,15 +268,26 @@ public:
       int selfRef,
       Vec2D* outSize) = 0;
 
-  virtual void setInputBoolean(int selfRef, const char* name, bool value) = 0;
-  virtual void setInputNumber(int selfRef, const char* name, float value) = 0;
+  /// object is the script being set, the caller of a setter this runs.
+  virtual void setInputBoolean(
+      int selfRef,
+      const char* name,
+      ScriptedObject* object,
+      bool value) = 0;
+  virtual void setInputNumber(
+      int selfRef,
+      const char* name,
+      ScriptedObject* object,
+      float value) = 0;
   virtual void setInputUnsigned(
       int selfRef,
       const char* name,
+      ScriptedObject* object,
       uint32_t value) = 0;
   virtual void setInputString(
       int selfRef,
       const char* name,
+      ScriptedObject* object,
       const char* value) = 0;
   virtual void setInputArtboard(
       int selfRef,
@@ -284,7 +297,17 @@ public:
   virtual void setInputViewModel(
       int selfRef,
       const char* name,
+      ScriptedObject* object,
       ViewModelInstanceValue* value) = 0;
+  /// self[name] becomes a NodeRef over id, 0 for none. The script reads the
+  /// node through object's ScriptedObject::nodeRefTarget, so a backend
+  /// without NodeRef inputs leaves this a no-op.
+  virtual void setInputNodeRef(
+      int selfRef,
+      const char* name,
+      ScriptedObject* object,
+      uint32_t id)
+  {}
 
 protected:
   /// Nulls every registered object's backend pointer, ahead of engine

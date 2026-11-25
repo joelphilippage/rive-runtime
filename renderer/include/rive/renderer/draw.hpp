@@ -18,6 +18,7 @@ namespace rive
 {
 class RiveRenderPath;
 class RiveRenderPaint;
+struct StrokeParams;
 } // namespace rive
 
 namespace rive::gpu
@@ -282,12 +283,29 @@ public:
       ColorInt modulatedColor,
       std::optional<IAABB> pixelBounds = {});
 
+  // True if a path can (and must) be discarded because it tessellates to zero
+  // spokes. (The tessellator does not allow zero-spoke paths.)
+  static bool tessellatesEmpty(const RiveRenderPath*, const RiveRenderPaint*);
+  static bool strokeTessellatesEmpty(
+      const RawPath&,
+      const StrokeParams&,
+      bool forceClosed = false);
+  static bool strokeTessellatesEmpty(
+      const RawPath&,
+      StrokeJoin,
+      StrokeCap,
+      bool forcedClosed);
+  static bool fillTessellatesEmpty(const RawPath& rawPath)
+  {
+    return !rawPath.hasSegments();
+  }
+
   // The pixels a draw of `path` with `paint` can touch, before any clipping.
   static IAABB calculatePixelBounds(
       const Mat2D& paintMatrix,
       const RiveRenderPath* path,
       const RiveRenderPaint* paint,
-      bool inkbleed = false);
+      uint8_t inkbleed = 0); // 0xff => 1/2px.
 
   // Determines how coverage is calculated for antialiasing and feathers.
   // CoverageType is mostly decided by the InterlockMode, but we keep these
@@ -299,10 +317,28 @@ public:
     clockwise,         // InterlockMode::clockwise
     clockwiseAtomic,   // InterlockMode::clockwiseAtomic
     depthStencil,      // InterlockMode::depthStencil
+    inkbleed,          // (InterlockMode::depthStencil && msaaSampleCount == 0)
     featherAtlas,      // Any InterlockMode may opt to use atlas coverage for
                        // large feathers; depthStencil always has to use an
                        // atlas for feathers.
   };
+
+  constexpr static bool usesDepthStencil(CoverageType coverageType)
+  {
+    switch (coverageType)
+    {
+      case CoverageType::depthStencil:
+      case CoverageType::inkbleed:
+        return true;
+      case CoverageType::pixelLocalStorage:
+      case CoverageType::clockwise:
+      case CoverageType::clockwiseAtomic:
+      case CoverageType::featherAtlas:
+        return false;
+    }
+    RIVE_UNREACHABLE();
+  }
+  bool usesDepthStencil() const { return usesDepthStencil(m_coverageType); }
 
   PathDraw(
       IAABB pixelBounds,
@@ -404,8 +440,12 @@ public:
   }
   // True if the triangulator should negate the Rive winding number when
   // outputting triangle vertices (because of a left-handed view matrix or
-  // NEGATE_PATH_FILL_COVERAGE_FLAG).
+  // TESS_FLAG_NEGATE_FILL_COVERAGE).
   bool triangulatorNegateWinding() const { return m_triangulatorNegateWinding; }
+  const gpu::ContourPathParams& contourPathParams() const
+  {
+    return m_contourPathParams;
+  }
 
   bool allocateResources(RenderContext::LogicalFlush*) override;
   void countSubpasses(const gpu::PlatformFeatures&) override;
@@ -428,7 +468,7 @@ public:
   void releaseRefs() override;
 
 protected:
-  struct ContourInfo
+  struct MidpointFanContourInfo
   {
     RawPath::Iter endOfContour;
     size_t endLineIdx;
@@ -446,14 +486,20 @@ protected:
     size_t extraRotationCount; // Rotations from appendChoppedPieces()
     uint32_t strokeCapSegmentCount;
     uint32_t paddingVertexCount;
-    RIVE_DEBUG_CODE(uint32_t tessVertexCount;)
+    uint32_t tessVertexCount; // Including padding.
+  };
+
+  struct OuterCubicContourInfo
+  {
+    uint32_t patchCount;
   };
 
   static CoverageType SelectCoverageType(
       const RiveRenderPaint*,
       float matrixMaxScale,
       const gpu::PlatformFeatures&,
-      gpu::InterlockMode);
+      gpu::InterlockMode,
+      uint32_t msaaSampleCount);
 
   // Prepares to draw the path as a fan tessellated around the midpoint.
   void initForMidpointFan(RenderContext*, const RiveRenderPaint*);
@@ -466,7 +512,7 @@ protected:
   // Counts the vertices a stroked or feathered contour adds for its polar
   // segments, joins and caps.
   uint32_t countStrokeContourVertices(
-      ContourInfo*,
+      MidpointFanContourInfo*,
       bool empty,
       size_t* extraRotationIdx,
       size_t* emptyStrokeCountForCaps);
@@ -530,11 +576,14 @@ protected:
   // This fill draws its AA as a final, separate hairline stroke in its own
   // subpass. (depthStencil only).
   bool m_hasHairlinePass = false;
+  // How far depthStencil insets the path: "0xff - inkbleed" for inkbleed
+  // coverage, 0 otherwise. (0xff => 1/2px.)
+  uint8_t m_inkbleedComplement = 0;
   float m_strokeRadius = 0;
   float m_featherRadius = 0;
   float m_additionalOutset = 0.0f;
   gpu::ContourDirections m_contourDirections;
-  uint32_t m_contourFlags = 0;
+  uint32_t m_tessFlags = 0;
 
   // Only used when rendering coverage via the feather atlas.
   gpu::AtlasTransform m_featherAtlasTransform;
@@ -553,7 +602,10 @@ protected:
   float m_strokeMatrixMaxScale;
   float m_polarSegmentsPerRadian;
 
-  ContourInfo* m_contours;
+  // Interior triangulation draws use m_outerCubicContours only.
+  // Everything else uses m_midpointFanContours instead.
+  MidpointFanContourInfo* m_midpointFanContours = nullptr;
+  OuterCubicContourInfo* m_outerCubicContours = nullptr;
   FixedQueue<uint8_t> m_numChops;
   FixedQueue<Vec2D> m_chopVertices;
   std::array<Vec2D, 2>* m_tangentPairs = nullptr;
@@ -565,6 +617,9 @@ protected:
 
   // Unique ID used by shaders for the current frame.
   uint32_t m_pathID = 0;
+
+  // Copied into each of our contour records.
+  gpu::ContourPathParams m_contourPathParams;
 
   union
   {

@@ -52,6 +52,9 @@ protected:
   File* m_file = nullptr;
   rcp<ViewModelInstance> m_viewModelInstance = nullptr;
   rcp<DataContext> m_dataContext = nullptr;
+  // Supplied with the mounted artboard by its property; kept on every
+  // non-stateful bind.
+  rcp<ViewModelInstance> m_ownViewModelInstance;
   // VMI actively used for binding. Either the stateful child VMI (borrowed
   // from children(); freed by the parent Artboard's m_Objects teardown) or a
   // dynamically-created bound VMI for a different ViewModel (owned here, see
@@ -157,6 +160,11 @@ public:
 #endif
   void updateArtboard(
       ViewModelInstanceArtboard* viewModelInstanceArtboard) override;
+  /// With mount false, only lets go of the artboard the value replaces, for
+  /// a later call to mount the new one.
+  virtual void swapArtboard(
+      ViewModelInstanceArtboard* viewModelInstanceArtboard,
+      bool mount);
   /// Whether remount() would bring this host back to how it was instanced:
   /// it mounts the artboard it was authored with. One bound to an artboard
   /// property mounts whatever that names, and a stateful one keeps view model
@@ -176,6 +184,9 @@ public:
     return m_Instance.get();
   }
   BoundsFidelity paintedWorldBounds(AABB* out) override;
+  /// The box of the artboard it shows, in its own space, where it draws
+  /// it; empty with nothing mounted.
+  AABB localBounds() const override;
 
   /// The artboard this one nests, decoded if the import deferred its body
   /// (Artboard::decoded; it may not have been instanced yet).

@@ -321,6 +321,24 @@ void replayRenderCommands(
             c.generation);
         break;
       }
+      case RenderCmd::makeImageFromPixels:
+      {
+        auto c = reader.read<MakeImageFromPixelsPOD>();
+        // A corrupt size past the 32-bit blob limit makes nothing.
+        uint64_t pixels = static_cast<uint64_t>(c.width) * c.height;
+        images.set(
+            c.id,
+            pixels == 0 || pixels > UINT32_MAX / 4
+                ? rcp<RenderImage>()
+                : factory->makeImageFromPixels(
+                      c.width,
+                      c.height,
+                      reader.blobAt(
+                          c.blobOffset,
+                          static_cast<uint32_t>(pixels * 4))),
+            c.generation);
+        break;
+      }
       case RenderCmd::makeBuffer:
       {
         auto c = reader.read<MakeBufferPOD>();
@@ -413,6 +431,7 @@ void replayRenderCommands(
               fresh->strokePosition(
                   static_cast<StrokePosition>(sh.strokePosition));
               fresh->feather(sh.feather);
+              fresh->inkbleed(sh.inkbleed);
               fresh->additiveness(sh.additiveness);
               fresh->blendMode(static_cast<BlendMode>(sh.blendMode));
               fresh->shaderTransform(sh.transform);
@@ -615,6 +634,16 @@ void replayRenderCommands(
         {
           pt->feather(c.value);
           table.paintShadows[c.paint].feather = c.value;
+        }
+        break;
+      }
+      case RenderCmd::paintInkbleed:
+      {
+        auto c = reader.read<PaintU8POD>();
+        if (auto* pt = paint(c.paint))
+        {
+          pt->inkbleed(c.value);
+          table.paintShadows[c.paint].inkbleed = c.value;
         }
         break;
       }

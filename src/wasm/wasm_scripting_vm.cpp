@@ -58,6 +58,7 @@
 #include "rive/wasm/artboard_wire.hpp"
 #include "rive/assets/font_asset.hpp"
 #include "rive/assets/image_asset.hpp"
+#include "rive/assets/library_asset_name.hpp"
 #include "rive/assets/shader_asset.hpp"
 #include "rive/async/work_pool.hpp"
 #include "rive/data_bind/data_context.hpp"
@@ -79,6 +80,7 @@
 #include "rive/math/path_measure.hpp"
 #include "rive/renderer.hpp"
 #include "rive/scripted/decoded_file.hpp"
+#include "rive/scripted/scripted_node_bounds.hpp"
 #include "rive/scripted/scripted_object.hpp"
 #include "rive/scripted/transition_child_ref.hpp"
 #include "rive/viewmodel/viewmodel.hpp"
@@ -289,18 +291,30 @@ namespace
 // Never destroyed, so they need no static constructor or destructor.
 [[clang::no_destroy]] VMPollList s_holdingList;
 [[clang::no_destroy]] VMPollList s_laneList;
-VMPollList* const t_holdingVMs = &s_holdingList;
-VMPollList* const t_laneVMs = &s_laneList;
+VMPollList* const s_holdingVMs = &s_holdingList;
+VMPollList* const s_laneVMs = &s_laneList;
+const VMPollList::Ref& holdingVMs() { return s_holdingVMs; }
+const VMPollList::Ref& laneVMs() { return s_laneVMs; }
 #else
-thread_local std::shared_ptr<std::recursive_mutex>
-    t_pollMutex = std::make_shared<std::recursive_mutex>();
-// The VMs holding outcomes, so a poll reaches them without walking every
-// artboard that might own one.
-thread_local std::shared_ptr<VMPollList>
-    t_holdingVMs = std::make_shared<VMPollList>(t_pollMutex);
-// The VMs with lanes started on this thread, so a poll reaches their output.
-thread_local std::shared_ptr<VMPollList>
-    t_laneVMs = std::make_shared<VMPollList>(t_pollMutex);
+struct ThreadPollLists
+{
+  std::shared_ptr<std::recursive_mutex>
+      mutex = std::make_shared<std::recursive_mutex>();
+  // The VMs holding outcomes, so a poll reaches them without walking every
+  // artboard that might own one.
+  std::shared_ptr<VMPollList> holding = std::make_shared<VMPollList>(mutex);
+  // The VMs with lanes started on this thread, so a poll reaches their output.
+  std::shared_ptr<VMPollList> lanes = std::make_shared<VMPollList>(mutex);
+};
+// Built on first use: at namespace scope Windows builds a thread_local as
+// each thread attaches, which can come before the heap exists.
+ThreadPollLists& threadPollLists()
+{
+  static thread_local ThreadPollLists lists;
+  return lists;
+}
+const VMPollList::Ref& holdingVMs() { return threadPollLists().holding; }
+const VMPollList::Ref& laneVMs() { return threadPollLists().lanes; }
 #endif
 constexpr size_t kLaneResultBytesPerPoll = 8u << 20;
 
@@ -917,6 +931,7 @@ WasmScriptingVM::ScriptCallScope::ScriptCallScope(
   bool outermost = vm->m_callDepth++ == 0;
   if (outermost)
   {
+    m_scopedNodesBefore = vm->m_scopedNodes.size();
     // Another VM's call on this thread may hold a region of its own.
     m_outerRegion = stashHeldRegion(&m_outerRegionId);
     // Paths that consume their own traps never reach reportTrap to clear
@@ -963,6 +978,10 @@ WasmScriptingVM::ScriptCallScope::~ScriptCallScope()
   {
     // A trap can unwind out of an exclusive section with its lock held.
     restoreHeldRegion(m_outerRegionId, m_outerRegion);
+    // Borrowed nodes, a script's NodeRef targets among them, last the call.
+    // One the host lent before it (a path effect's shape, minted ahead of
+    // the call that stages its path) is the host's to release.
+    m_vm->releaseScopedNodes(m_scopedNodesBefore);
 #if defined(RIVE_CANVAS) && defined(RIVE_ORE)
     ore::Context* oreContext = gpuOreContext(m_vm);
     if (oreContext != nullptr &&
@@ -1133,7 +1152,11 @@ WasmScriptingVM::CallOutcome WasmScriptingVM::callModuleChecked(
     reportTrap(name);
     return CallOutcome::trapped;
   }
-  *result = buf[0];
+  // A void export leaves argv[0] in buf[0]; only a declared result counts.
+  if (wasm_func_get_result_count(f, m_state->instance) != 0)
+  {
+    *result = buf[0];
+  }
   return CallOutcome::ok;
 }
 
@@ -3197,8 +3220,68 @@ void paintShaderTransformImpl(
   }
 }
 
-// The object's file asset of type T by name; accept skips matches that
-// carry nothing, the way the Luau lookups keep scanning past them.
+// The scope the std leads a name with, slash included: a library's prefix,
+// or nothing for the project's. Empty for a name as a script wrote it.
+static std::string_view leadingScope(std::string_view name)
+{
+  std::string_view library = libraryAssetPrefix(name);
+  bool scoped = !library.empty() || name.substr(0, 1) == "/";
+  return name.substr(0, scoped ? library.size() + 1 : 0);
+}
+
+// Whether an asset at a path, of a bare name, answers a name as the std
+// sends it, which for one it scoped is as the Luau lookups match.
+static bool answersTo(
+    std::string_view path,
+    std::string_view bare,
+    std::string_view name)
+{
+  // All that a module baked before scopes sends, and Luau on this VM.
+  if (bare == name)
+  {
+    return true;
+  }
+  if (name.substr(0, 4) == "lib:")
+  {
+    size_t slash = name.find('/', 4);
+    return slash != std::string_view::npos && isLibraryAssetName(
+                                                  path,
+                                                  name.substr(4, slash - 4),
+                                                  name.substr(slash + 1));
+  }
+  std::string_view scope = leadingScope(name);
+  if (scope.empty())
+  {
+    return path == name;
+  }
+  std::string_view library = scope.substr(0, scope.size() - 1);
+  if (libraryAssetPrefix(path) != library)
+  {
+    return false;
+  }
+  std::string_view rest = name.substr(scope.size());
+  return bare == rest ||
+         path.substr(library.empty() ? 0 : scope.size()) == rest;
+}
+
+// A shader's path is its folder and name, as a module's, and any other
+// asset's is its name.
+static bool answersTo(const FileAsset* asset, std::string_view name)
+{
+  if (asset->is<ShaderAsset>() &&
+      !asset->as<ShaderAsset>()->folderPath().empty())
+  {
+    return answersTo(
+        asset->as<ShaderAsset>()->folderPath() + "/" + asset->name(),
+        asset->name(),
+        name);
+  }
+  return answersTo(asset->name(), asset->name(), name);
+}
+
+// The object's first file asset of type T that answers name; accept skips
+// matches that carry nothing, the way the Luau lookups keep scanning past
+// them.
 FileAsset* findFileAsset(
     WasmScriptingVM* vm,
     uint32_t objectHandle,
@@ -3219,14 +3302,11 @@ FileAsset* findFileAsset(
   {
     return nullptr;
   }
-  std::string key(name, length);
+  std::string_view key(name, length);
   for (const auto& asset : object->scriptAsset()->file()->assets())
   {
-    if (!asset->isTypeOf(typeKey) || asset->name() != key)
-    {
-      continue;
-    }
-    if (accept == nullptr || accept(asset.get()))
+    if (asset->isTypeOf(typeKey) && answersTo(asset.get(), key) &&
+        (accept == nullptr || accept(asset.get())))
     {
       return asset.get();
     }
@@ -3355,6 +3435,31 @@ uint32_t imageLoadImpl(
   }
   auto image = vm->factory()->decodeImage(
       Span<const uint8_t>(bytes, byteCount));
+  if (image == nullptr)
+  {
+    return 0;
+  }
+  return vm->handles().mint(
+      WasmScriptingVM::HandleTable::Tag::image,
+      new HostImage{std::move(image)});
+}
+
+uint32_t imageFromPixelsImpl(
+    WasmScriptingVM* vm,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t* pixels,
+    uint32_t byteCount)
+{
+  if (vm == nullptr || vm->factory() == nullptr || pixels == nullptr)
+  {
+    return 0;
+  }
+  // The factory checks the size against the pixels.
+  auto image = vm->factory()->makeImageFromPixels(
+      width,
+      height,
+      Span<const uint8_t>(pixels, byteCount));
   if (image == nullptr)
   {
     return 0;
@@ -4552,6 +4657,26 @@ uint32_t gpuShaderTargetImpl(WasmScriptingVM* vm)
                                : (uint32_t)ore::ShaderTarget::wgsl;
 }
 
+// The length of the RSTB a name found, copied out when it fits. All ones for
+// one with no bytes at a scoped name, where Luau looks no further.
+static uint32_t copyShaderBytes(
+    std::string_view name,
+    Span<const uint8_t> rstb,
+    uint8_t* out,
+    uint32_t outCount)
+{
+  // Only to a call giving no room, the std's: Luau's shim reads a length.
+  if (rstb.empty() && outCount == 0 && !leadingScope(name).empty())
+  {
+    return UINT32_MAX;
+  }
+  if (rstb.size() <= outCount)
+  {
+    memcpy(out, rstb.data(), rstb.size());
+  }
+  return (uint32_t)rstb.size();
+}
+
 uint32_t gpuShaderAssetBytesImpl(
     WasmScriptingVM* vm,
     uint32_t objectHandle,
@@ -4564,33 +4689,26 @@ uint32_t gpuShaderAssetBytesImpl(
   {
     return 0;
   }
+  std::string_view named(name, nameLength);
 #ifdef WITH_RIVE_TOOLS
   // Editor path first, matching the Luau lane: RSTBs compiled during
   // requestWasmVM shadow whatever a file asset carries.
   {
-    const std::vector<uint8_t>* rstb = vm->findShaderRstb(
-        std::string(name, nameLength));
+    const std::vector<uint8_t>* rstb = vm->findShaderRstb(std::string(named));
     if (rstb != nullptr)
     {
-      if (rstb->size() <= outCount)
-      {
-        memcpy(out, rstb->data(), rstb->size());
-      }
-      return (uint32_t)rstb->size();
+      return copyShaderBytes(
+          named,
+          Span<const uint8_t>(rstb->data(), rstb->size()),
+          out,
+          outCount);
     }
   }
 #endif
   auto asset = findFileAsset<ShaderAsset>(vm, objectHandle, name, nameLength);
-  if (asset == nullptr)
-  {
-    return 0;
-  }
-  auto rstb = asset->rstb();
-  if (rstb.size() <= outCount)
-  {
-    memcpy(out, rstb.data(), rstb.size());
-  }
-  return (uint32_t)rstb.size();
+  return asset == nullptr
+             ? 0
+             : copyShaderBytes(named, asset->rstb(), out, outCount);
 }
 
 uint32_t gpuShaderAssetIdImpl(
@@ -4624,7 +4742,6 @@ static uint32_t mintAssetEntryModule(
     WasmScriptingVM* vm,
     ore::Context* oreContext,
     const ShaderAsset& asset,
-    const std::string& name,
     uint32_t entry)
 {
   uint32_t handle = 0;
@@ -4638,25 +4755,6 @@ static uint32_t mintAssetEntryModule(
         if (entry < first || entry - first >= count)
         {
           return true;
-        }
-        // Judged per entry where each has its own module, so a fallback entry
-        // still builds beside one that reads a multisampled texture.
-        std::string notice;
-        if (!ore::admitMultisampledReads(
-                *oreContext,
-                asset,
-                name,
-                vm->noticedShaders(),
-                &notice,
-                count == 1 ? &views[entry] : nullptr))
-        {
-          handle = gpuRejected(vm, oreContext, "Shader");
-          return false;
-        }
-        if (!notice.empty())
-        {
-          notice += '\n';
-          WasmScriptingVMNatives::print(vm, notice.data(), notice.size());
         }
         handle = mintShaderModule(vm, oreContext, desc);
         return false;
@@ -4672,7 +4770,6 @@ static uint32_t mintRstbEntryModule(
     const uint8_t* rstb,
     uint32_t rstbCount,
     uint32_t assetId,
-    const std::string& name,
     uint32_t entry)
 {
   ShaderAsset asset;
@@ -4681,7 +4778,7 @@ static uint32_t mintRstbEntryModule(
     return 0;
   }
   asset.assetId(assetId);
-  return mintAssetEntryModule(vm, oreContext, asset, name, entry);
+  return mintAssetEntryModule(vm, oreContext, asset, entry);
 }
 #endif
 
@@ -4713,7 +4810,6 @@ uint32_t gpuShaderModuleFromAssetImpl(
         rstb->data(),
         (uint32_t)rstb->size(),
         fileAsset != nullptr ? fileAsset->assetId() : 0,
-        std::string(name, nameLength),
         entry);
   }
 #endif
@@ -4721,12 +4817,7 @@ uint32_t gpuShaderModuleFromAssetImpl(
   {
     return 0;
   }
-  return mintAssetEntryModule(
-      vm,
-      oreContext,
-      *fileAsset,
-      std::string(name, nameLength),
-      entry);
+  return mintAssetEntryModule(vm, oreContext, *fileAsset, entry);
 }
 
 #ifdef WITH_RIVE_TOOLS
@@ -4742,14 +4833,7 @@ uint32_t gpuShaderModuleFromRstbImpl(
   {
     return 0;
   }
-  return mintRstbEntryModule(
-      vm,
-      oreContext,
-      rstb,
-      rstbCount,
-      assetId,
-      std::string(),
-      entry);
+  return mintRstbEntryModule(vm, oreContext, rstb, rstbCount, assetId, entry);
 }
 #endif
 
@@ -7409,9 +7493,15 @@ uint32_t dataGlobalViewModelImpl(
   auto object = static_cast<ScriptedObject*>(vm->handles().resolve(
       objectHandle,
       WasmScriptingVM::HandleTable::Tag::object));
+  if (object != nullptr && object->dataContext() == nullptr)
+  {
+    // Not bound yet, as when init runs on a new instance: init runs again
+    // once a data context arrives, as it does for context.viewModel().
+    vm->noteMissingRequestedData();
+    return 0;
+  }
   if (object == nullptr || object->scriptAsset() == nullptr ||
-      object->scriptAsset()->file() == nullptr ||
-      object->dataContext() == nullptr)
+      object->scriptAsset()->file() == nullptr)
   {
     return 0;
   }
@@ -7561,6 +7651,8 @@ struct HostArtboard : public RefCnt<HostArtboard>
   std::unique_ptr<StateMachineInstance> stateMachine;
   rcp<ViewModelInstance> viewModelInstance;
   rcp<DataContext> parentDataContext;
+  // Set on a RiveFile.artboard root, which pins its file.
+  rcp<File> decodedFile;
 
   HostArtboard(
       File* fileValue,
@@ -7594,6 +7686,14 @@ struct HostArtboard : public RefCnt<HostArtboard>
     }
   }
 
+  HostArtboard(rcp<File> decoded, DecodedRoot&& root)
+      : file(decoded.get())
+      , artboard(std::move(root.artboard))
+      , stateMachine(std::move(root.stateMachine))
+      , viewModelInstance(std::move(root.viewModel))
+      , decodedFile(std::move(decoded))
+  {}
+
   ~HostArtboard()
   {
     // State machine before artboard; its destructor touches the artboard.
@@ -7603,6 +7703,14 @@ struct HostArtboard : public RefCnt<HostArtboard>
 
   bool advance(float seconds)
   {
+    if (decodedFile != nullptr)
+    {
+      // A root, which no host frame advances: the per-frame entry point for a
+      // machine; without one, keep ticking while async work is pending.
+      return stateMachine != nullptr ? stateMachine->advanceAndApply(seconds)
+                                     : artboard->advance(seconds) ||
+                                           artboard->hasPendingAsyncWork();
+    }
     if (stateMachine != nullptr)
     {
       // Bound view models advance with the host frame, not here.
@@ -7880,9 +7988,25 @@ uint32_t artboardInstanceImpl(
   {
     return 0;
   }
+  auto vmi = vmiHandle != 0 ? resolveVmiArg(vm, vmiHandle) : nullptr;
+  if (host->decodedFile != nullptr)
+  {
+    // A fresh root from the file, not a copy of this one's live state, with
+    // view model instances of its own.
+    DecodedRoot root = decodedRootLike(
+        *host->decodedFile,
+        *host->artboard,
+        std::move(vmi));
+    if (root.artboard == nullptr)
+    {
+      return 0;
+    }
+    return vm->handles().mint(
+        WasmScriptingVM::HandleTable::Tag::artboard,
+        new HostArtboard(host->decodedFile, std::move(root)));
+  }
   auto clone = host->artboard->instance();
   clone->frameOrigin(false);
-  auto vmi = vmiHandle != 0 ? resolveVmiArg(vm, vmiHandle) : nullptr;
   return vm->handles().mint(
       WasmScriptingVM::HandleTable::Tag::artboard,
       new HostArtboard(
@@ -8132,17 +8256,28 @@ void artboardAnimationSetTimeImpl(
 }
 
 // Nodes pin their artboard; the component pointer lives inside its instance.
-// Without an owner the node borrows a path effect's shape for that update.
+// A node with an object is of the artboard that scripted object lives in: a
+// NodeRef's target, context:artboard() or context:node(), or a node reached
+// from one. Kept like an owned one, it reads as stale, and drops writes, once
+// the object's handle is released.
+// With neither owner nor object the node is borrowed for the host's call
+// into the module: a path effect's shape for that update.
 struct HostNode
 {
   rcp<HostArtboard> owner;
   TransformComponent* component;
+  uint32_t object = 0;
 #ifdef WITH_RIVE_TOOLS
-  // Set in place of component when a host's source backs the node, always
-  // borrowed. The guest reads a path's verbs and points, and a node's child
-  // count and handles, in separate calls, so each is asked for once.
+  // Set in place of component when a host's source backs the node. A
+  // borrowed one is read once per call: the guest reads a path's verbs and
+  // points, and a node's child count and handles, in separate calls, so each
+  // is asked for once. A kept one is read afresh, since the stage changes
+  // between calls.
   WasmNodeSource* source = nullptr;
   uint32_t sourceId = 0;
+  // A NodeRef's own node names the input, not the target: each read asks
+  // the source which node that is now.
+  uint32_t sourceRef = 0;
   bool sourcePathRead = false;
   std::unique_ptr<RawPath> sourcePath;
   bool sourceChildrenRead = false;
@@ -8153,12 +8288,13 @@ struct HostNode
 uint32_t mintNode(
     WasmScriptingVM* vm,
     rcp<HostArtboard> owner,
-    TransformComponent* component)
+    TransformComponent* component,
+    uint32_t object = 0)
 {
-  bool borrowed = owner == nullptr;
+  bool borrowed = owner == nullptr && object == 0;
   uint32_t handle = vm->handles().mint(
       WasmScriptingVM::HandleTable::Tag::node,
-      new HostNode{std::move(owner), component});
+      new HostNode{std::move(owner), component, object});
   if (borrowed)
   {
     vm->scopedNodes().push_back(handle);
@@ -8167,41 +8303,56 @@ uint32_t mintNode(
 }
 
 #ifdef WITH_RIVE_TOOLS
+// Scoped to the call that lent the source, unless an object's source backs
+// it, which holds as long as that object.
 uint32_t mintSourceNode(
     WasmScriptingVM* vm,
     WasmNodeSource* source,
-    uint32_t id)
+    uint32_t id,
+    uint32_t object = 0,
+    uint32_t ref = 0)
 {
-  auto node = new HostNode{nullptr, nullptr};
+  auto node = new HostNode{nullptr, nullptr, object};
   node->source = source;
   node->sourceId = id;
+  node->sourceRef = ref;
   uint32_t handle = vm->handles().mint(
       WasmScriptingVM::HandleTable::Tag::node,
       node);
-  vm->scopedNodes().push_back(handle);
+  if (object == 0)
+  {
+    vm->scopedNodes().push_back(handle);
+  }
   return handle;
+}
+
+// The source's id for the node now, 0 when a NodeRef names none.
+uint32_t sourceNodeId(HostNode* host)
+{
+  return host->sourceRef != 0 ? host->source->resolveRef(host->sourceRef)
+                              : host->sourceId;
 }
 
 const RawPath* sourceNodePath(HostNode* host)
 {
-  if (!host->sourcePathRead)
+  if (!host->sourcePathRead || host->object != 0)
   {
     host->sourcePathRead = true;
     auto path = std::make_unique<RawPath>();
-    if (host->source->path(host->sourceId, *path))
-    {
-      host->sourcePath = std::move(path);
-    }
+    host->sourcePath = host->source->path(sourceNodeId(host), *path)
+                           ? std::move(path)
+                           : nullptr;
   }
   return host->sourcePath.get();
 }
 
 const std::vector<uint32_t>& sourceNodeChildren(HostNode* host)
 {
-  if (!host->sourceChildrenRead)
+  if (!host->sourceChildrenRead || host->object != 0)
   {
     host->sourceChildrenRead = true;
-    host->source->children(host->sourceId, host->sourceChildren);
+    host->sourceChildren.clear();
+    host->source->children(sourceNodeId(host), host->sourceChildren);
   }
   return host->sourceChildren;
 }
@@ -8317,7 +8468,7 @@ uint32_t artboardTextEventImpl(
   return host->stateMachine->textInput(std::string(text, length)) ? 1 : 0;
 }
 
-HostNode* resolveNode(WasmScriptingVM* vm, uint32_t handle)
+HostNode* resolveNodeHandle(WasmScriptingVM* vm, uint32_t handle)
 {
   if (vm == nullptr)
   {
@@ -8327,11 +8478,69 @@ HostNode* resolveNode(WasmScriptingVM* vm, uint32_t handle)
       vm->handles().resolve(handle, WasmScriptingVM::HandleTable::Tag::node));
 }
 
-void artboardNodeReleaseImpl(WasmScriptingVM* vm, uint32_t handle)
+ScriptedObject* nodeObject(WasmScriptingVM* vm, const HostNode* host)
+{
+  return static_cast<ScriptedObject*>(vm->handles().resolve(
+      host->object,
+      WasmScriptingVM::HandleTable::Tag::object));
+}
+
+// Null for a stale handle, for a NodeRef's node whose object is gone (its
+// component went with the object's artboard), and in the editor for a
+// NodeRef's node whose input names no node it takes right now: id 0 would
+// read through another source.
+HostNode* resolveNode(WasmScriptingVM* vm, uint32_t handle)
+{
+  auto host = resolveNodeHandle(vm, handle);
+  if (host != nullptr && host->object != 0 && nodeObject(vm, host) == nullptr)
+  {
+    return nullptr;
+  }
+#ifdef WITH_RIVE_TOOLS
+  if (host != nullptr && host->source != nullptr && host->sourceRef != 0 &&
+      host->source->resolveRef(host->sourceRef) == 0)
+  {
+    return nullptr;
+  }
+#endif
+  return host;
+}
+
+uint32_t artboardNodeLiveImpl(WasmScriptingVM* vm, uint32_t handle)
 {
   auto host = resolveNode(vm, handle);
+  if (host == nullptr)
+  {
+    return 0;
+  }
+#ifdef WITH_RIVE_TOOLS
+  if (host->source != nullptr)
+  {
+    return sourceNodeId(host) != 0 ? 1 : 0;
+  }
+#endif
+  return 1;
+}
+
+// Notes a read of an object node, one resolveNode found live, for the update
+// or advance running (see ScriptedObject::trackRead). A node of an owned
+// artboard is not tracked.
+void trackNodeRead(
+    const HostNode* host,
+    Component* component,
+    ComponentDirt dirt)
+{
+  if (host->object != 0)
+  {
+    ScriptedObject::trackRead(component, dirt);
+  }
+}
+
+void artboardNodeReleaseImpl(WasmScriptingVM* vm, uint32_t handle)
+{
+  auto host = resolveNodeHandle(vm, handle);
   // A borrowed node is released when its path effect update returns.
-  if (host == nullptr || host->owner == nullptr)
+  if (host == nullptr || (host->owner == nullptr && host->object == 0))
   {
     return;
   }
@@ -8360,10 +8569,11 @@ void artboardNodeTransformImpl(
 #ifdef WITH_RIVE_TOOLS
   if (host->source != nullptr)
   {
-    host->source->transform(host->sourceId, out);
+    host->source->transform(sourceNodeId(host), out);
     return;
   }
 #endif
+  trackNodeRead(host, host->component, ComponentDirt::Transform);
   out[0] = host->component->x();
   out[1] = host->component->y();
   out[2] = host->component->rotation();
@@ -8411,7 +8621,7 @@ void artboardNodeSetImpl(
 #ifdef WITH_RIVE_TOOLS
   if (host->source != nullptr)
   {
-    host->source->set(host->sourceId, field, v0, v1);
+    host->source->set(sourceNodeId(host), field, v0, v1);
     return;
   }
 #endif
@@ -8458,10 +8668,14 @@ void artboardNodeWorldTransformImpl(
 #ifdef WITH_RIVE_TOOLS
   if (host != nullptr && host->source != nullptr)
   {
-    host->source->worldTransform(host->sourceId, out);
+    host->source->worldTransform(sourceNodeId(host), out);
     return;
   }
 #endif
+  if (host != nullptr)
+  {
+    trackNodeRead(host, host->component, ComponentDirt::WorldTransform);
+  }
   Mat2D world = host != nullptr ? host->component->worldTransform() : Mat2D();
   for (int i = 0; i < 6; i++)
   {
@@ -8483,17 +8697,23 @@ void artboardNodeSetWorldTransformImpl(
 #ifdef WITH_RIVE_TOOLS
   if (host->source != nullptr)
   {
-    host->source->setWorldTransform(host->sourceId, values);
+    host->source->setWorldTransform(sourceNodeId(host), values);
     return;
   }
 #endif
-  host->component->mutableWorldTransform() = Mat2D(
-      values[0],
-      values[1],
-      values[2],
-      values[3],
-      values[4],
-      values[5]);
+  Mat2D value(values[0], values[1], values[2], values[3], values[4], values[5]);
+  Mat2D& transform = host->component->mutableWorldTransform();
+  // Writing back the matrix it holds wakes nothing, so a script that writes
+  // what it read settles.
+  if (transform == value)
+  {
+    return;
+  }
+  transform = value;
+  if (auto artboard = host->component->artboard())
+  {
+    artboard->scriptWroteWorldTransform(host->component);
+  }
 }
 
 void artboardNodeDecomposeImpl(
@@ -8510,7 +8730,7 @@ void artboardNodeDecomposeImpl(
 #ifdef WITH_RIVE_TOOLS
   if (host->source != nullptr)
   {
-    host->source->decompose(host->sourceId, values);
+    host->source->decompose(sourceNodeId(host), values);
     return;
   }
 #endif
@@ -8548,7 +8768,9 @@ const RawPath* nodeRawPath(WasmScriptingVM* vm, uint32_t handle)
   {
     return nullptr;
   }
-  return &host->component->as<Path>()->rawPath();
+  auto path = host->component->as<Path>();
+  trackNodeRead(host, path, ScriptedReadTracker::pathDirt(path));
+  return &path->rawPath();
 }
 
 uint32_t artboardNodePathVerbsImpl(
@@ -8653,7 +8875,7 @@ uint32_t artboardNodeChildrenImpl(
     }
     for (uint32_t i = 0; i < idCount; i++)
     {
-      out[i] = mintSourceNode(vm, source, ids[i]);
+      out[i] = mintSourceNode(vm, source, ids[i], host->object);
     }
     return idCount;
   }
@@ -8680,7 +8902,11 @@ uint32_t artboardNodeChildrenImpl(
   {
     if (child->is<TransformComponent>())
     {
-      out[index++] = mintNode(vm, host->owner, child->as<TransformComponent>());
+      out[index++] = mintNode(
+          vm,
+          host->owner,
+          child->as<TransformComponent>(),
+          host->object);
     }
   }
   return count;
@@ -8696,8 +8922,10 @@ uint32_t artboardNodeParentImpl(WasmScriptingVM* vm, uint32_t handle)
 #ifdef WITH_RIVE_TOOLS
   if (host->source != nullptr)
   {
-    uint32_t parentId = host->source->parent(host->sourceId);
-    return parentId == 0 ? 0 : mintSourceNode(vm, host->source, parentId);
+    uint32_t parentId = host->source->parent(sourceNodeId(host));
+    return parentId == 0
+               ? 0
+               : mintSourceNode(vm, host->source, parentId, host->object);
   }
 #endif
   auto parent = host->component->parent();
@@ -8705,7 +8933,247 @@ uint32_t artboardNodeParentImpl(WasmScriptingVM* vm, uint32_t handle)
   {
     return 0;
   }
-  return mintNode(vm, host->owner, parent->as<TransformComponent>());
+  return mintNode(
+      vm,
+      host->owner,
+      parent->as<TransformComponent>(),
+      host->object);
+}
+
+uint32_t artboardNodeRefImpl(
+    WasmScriptingVM* vm,
+    uint32_t object,
+    uint32_t id,
+    uint32_t typeKey)
+{
+  if (vm == nullptr || id == 0)
+  {
+    return 0;
+  }
+  auto scripted = static_cast<ScriptedObject*>(
+      vm->handles().resolve(object, WasmScriptingVM::HandleTable::Tag::object));
+  if (scripted == nullptr)
+  {
+    return 0;
+  }
+#ifdef WITH_RIVE_TOOLS
+  // The editor's stage objects are no artboard components; their ids name
+  // NodeRefs of the source the editor installed, whose target can change
+  // while the node is kept: each read asks the source for it again, as
+  // node_live does.
+  if (scripted->component() == nullptr && vm->nodeRefSource() != nullptr)
+  {
+    return mintSourceNode(vm, vm->nodeRefSource(), 0, object, id);
+  }
+#endif
+  // typeKey is reserved for typed NodeRefs; any transform is taken.
+  (void)typeKey;
+  auto target = scripted->nodeRefTarget(id);
+  if (target == nullptr)
+  {
+    return 0;
+  }
+  return mintNode(vm, nullptr, target, object);
+}
+
+ScriptedObject* resolveScriptedObject(WasmScriptingVM* vm, uint32_t object)
+{
+  if (vm == nullptr)
+  {
+    return nullptr;
+  }
+  return static_cast<ScriptedObject*>(
+      vm->handles().resolve(object, WasmScriptingVM::HandleTable::Tag::object));
+}
+
+uint32_t artboardHostArtboardImpl(WasmScriptingVM* vm, uint32_t object)
+{
+  auto scriptedObject = resolveScriptedObject(vm, object);
+  if (scriptedObject == nullptr)
+  {
+    return 0;
+  }
+#ifdef WITH_RIVE_TOOLS
+  auto stage = scriptedObject->stageNodes();
+  if (stage.source != nullptr)
+  {
+    return stage.artboard == 0
+               ? 0
+               : mintSourceNode(vm, stage.source, stage.artboard, object);
+  }
+#endif
+  auto component = scriptedObject->component();
+  auto artboard = component != nullptr ? component->artboard() : nullptr;
+  return artboard != nullptr ? mintNode(vm, nullptr, artboard, object) : 0;
+}
+
+uint32_t artboardHostNodeImpl(WasmScriptingVM* vm, uint32_t object)
+{
+  auto scriptedObject = resolveScriptedObject(vm, object);
+  if (scriptedObject == nullptr)
+  {
+    return 0;
+  }
+#ifdef WITH_RIVE_TOOLS
+  auto stage = scriptedObject->stageNodes();
+  if (stage.source != nullptr)
+  {
+    return stage.self == 0
+               ? 0
+               : mintSourceNode(vm, stage.source, stage.self, object);
+  }
+#endif
+  auto component = scriptedObject->component();
+  if (component == nullptr || !component->is<TransformComponent>())
+  {
+    return 0;
+  }
+  return mintNode(vm, nullptr, component->as<TransformComponent>(), object);
+}
+
+uint32_t artboardNodeNameImpl(
+    WasmScriptingVM* vm,
+    uint32_t handle,
+    char* out,
+    uint32_t outCount)
+{
+  auto host = resolveNode(vm, handle);
+  if (host == nullptr)
+  {
+    return 0;
+  }
+#ifdef WITH_RIVE_TOOLS
+  if (host->source != nullptr)
+  {
+    std::string name;
+    host->source->name(sourceNodeId(host), name);
+    return fillModuleString(vm, name, out, outCount);
+  }
+#endif
+  return fillModuleString(vm, host->component->name(), out, outCount);
+}
+
+uint32_t artboardNodeFindImpl(
+    WasmScriptingVM* vm,
+    uint32_t handle,
+    const char* name,
+    uint32_t length)
+{
+  auto host = resolveNode(vm, handle);
+  // Names that were not exported are empty at runtime, so an empty name
+  // names nothing.
+  if (host == nullptr || length == 0)
+  {
+    return 0;
+  }
+#ifdef WITH_RIVE_TOOLS
+  if (host->source != nullptr)
+  {
+    uint32_t id = host->source->find(
+        sourceNodeId(host),
+        std::string(name, length));
+    return id == 0 ? 0 : mintSourceNode(vm, host->source, id, host->object);
+  }
+#endif
+  auto artboard = host->component->artboard();
+  auto component = artboard != nullptr ? artboard->find<TransformComponent>(
+                                             std::string(name, length))
+                                       : nullptr;
+  return component != nullptr
+             ? mintNode(vm, host->owner, component, host->object)
+             : 0;
+}
+
+void artboardNodeArtboardMetricsImpl(
+    WasmScriptingVM* vm,
+    uint32_t handle,
+    float* out,
+    uint32_t outCount)
+{
+  if (outCount < 6)
+  {
+    return;
+  }
+  auto host = resolveNode(vm, handle);
+  if (host == nullptr)
+  {
+    memset(out, 0, 6 * sizeof(float));
+    return;
+  }
+#ifdef WITH_RIVE_TOOLS
+  if (host->source != nullptr)
+  {
+    host->source->artboardMetrics(sourceNodeId(host), out);
+    return;
+  }
+#endif
+  auto artboard = host->component->artboard();
+  if (artboard == nullptr)
+  {
+    memset(out, 0, 6 * sizeof(float));
+    return;
+  }
+  // A size change reaches the artboard as path dirt, as its frame is rebuilt.
+  trackNodeRead(host, artboard, ComponentDirt::Path);
+  AABB bounds = artboard->bounds();
+  out[0] = artboard->width();
+  out[1] = artboard->height();
+  out[2] = bounds.minX;
+  out[3] = bounds.minY;
+  out[4] = bounds.maxX;
+  out[5] = bounds.maxY;
+}
+
+void artboardNodeBoundsImpl(
+    WasmScriptingVM* vm,
+    uint32_t handle,
+    uint32_t world,
+    float* out,
+    uint32_t outCount)
+{
+  if (outCount < 4)
+  {
+    return;
+  }
+  auto host = resolveNode(vm, handle);
+  // A stale node reads as a zero box, as the Luau lane's empty node does.
+  AABB bounds;
+  if (host != nullptr)
+  {
+#ifdef WITH_RIVE_TOOLS
+    if (host->source != nullptr)
+    {
+      float local[4];
+      host->source->bounds(sourceNodeId(host), local);
+      Mat2D transform;
+      if (world != 0)
+      {
+        float m[6];
+        host->source->worldTransform(sourceNodeId(host), m);
+        transform = Mat2D(m[0], m[1], m[2], m[3], m[4], m[5]);
+      }
+      bounds = scriptedNodeBounds(
+          AABB(local[0], local[1], local[2], local[3]),
+          world != 0 ? &transform : nullptr);
+    }
+    else
+#endif
+    {
+      TransformComponent* component = host->component;
+      trackNodeRead(host, component, ScriptedReadTracker::boundsDirt());
+      if (auto composer = ScriptedReadTracker::boundsComposer(component))
+      {
+        trackNodeRead(host, composer, ComponentDirt::Path);
+      }
+      bounds = scriptedNodeBounds(
+          component->localBounds(),
+          world != 0 ? &component->worldTransform() : nullptr);
+    }
+  }
+  out[0] = bounds.minX;
+  out[1] = bounds.minY;
+  out[2] = bounds.maxX;
+  out[3] = bounds.maxY;
 }
 
 // --- rive_data_v1 asset properties (image/font/blob) ------------------------
@@ -9090,8 +9558,12 @@ struct HostText
   // Fonts the layout produced, fallbacks included, handed to the module as
   // handles this text owns.
   std::unordered_map<const Font*, uint32_t> fontHandles;
-  // RawText revision the records were built from; ~0u before the first.
-  uint32_t snapshotRevision = ~0u;
+  // RawText revisions the line records, and the run and glyph records, were
+  // built from; ~0u before the first. Reading lines builds no glyph records.
+  uint32_t lineRevision = ~0u;
+  uint32_t glyphRevision = ~0u;
+  // set_marks' paints, for the next append only.
+  RawText::RunMarks pendingMarks;
 };
 
 HostText* resolveText(WasmScriptingVM* vm, uint32_t handle)
@@ -9117,26 +9589,52 @@ void deleteHostText(WasmScriptingVM* vm, HostText* host)
   delete host;
 }
 
-void buildTextSnapshot(WasmScriptingVM* vm, HostText* host)
+void buildLineRecords(HostText* host)
 {
-  if (host->snapshotRevision == host->text.revision())
+  RawText& text = host->text;
+  if (host->lineRevision == text.revision())
   {
     return;
   }
-  host->snapshotRevision = host->text.revision();
-  host->runs.clear();
+  host->lineRevision = text.revision();
   host->lineWords.clear();
-  host->runWords.clear();
-  host->glyphWords.clear();
-
-  RawText& text = host->text;
   const GlyphLookup& lookup = text.layoutView().glyphLookup();
-  std::unordered_map<const GlyphRun*, uint32_t> runIndices;
-  uint32_t glyphCount = 0;
+  uint32_t glyphStart = 0;
   for (uint32_t line = 0; line < text.lineCount(); line++)
   {
     const OrderedLine& orderedLine = text.orderedLines()[line];
-    uint32_t glyphStart = glyphCount;
+    uint32_t glyphCount = text.lineGlyphCount(line);
+    host->lineWords.insert(
+        host->lineWords.end(),
+        {glyphStart,
+         glyphCount,
+         (uint32_t)text.lineDirection(line),
+         orderedLine.firstCodePointIndex(lookup),
+         orderedLine.lastCodePointIndex(lookup),
+         floatBits(orderedLine.startX()),
+         floatBits(text.lineTop(line)),
+         floatBits(orderedLine.y()),
+         floatBits(orderedLine.bottom())});
+    glyphStart += glyphCount;
+  }
+}
+
+void buildGlyphRecords(WasmScriptingVM* vm, HostText* host)
+{
+  RawText& text = host->text;
+  if (host->glyphRevision == text.revision())
+  {
+    return;
+  }
+  host->glyphRevision = text.revision();
+  host->runs.clear();
+  host->runWords.clear();
+  host->glyphWords.clear();
+
+  std::unordered_map<const GlyphRun*, uint32_t> runIndices;
+  for (uint32_t line = 0; line < text.lineCount(); line++)
+  {
+    const OrderedLine& orderedLine = text.orderedLines()[line];
     text.forEachGlyph(
         line,
         [&](const GlyphRun& run, uint32_t glyphIndex, Vec2D position) {
@@ -9145,7 +9643,6 @@ void buildTextSnapshot(WasmScriptingVM* vm, HostText* host)
           {
             host->runs.push_back(&run);
           }
-          glyphCount++;
           GlyphID glyphId = run.glyphs[glyphIndex];
           uint32_t flags = (run.level & 1) |
                            (run.font->isColorGlyph(glyphId) ? 2 : 0);
@@ -9157,20 +9654,9 @@ void buildTextSnapshot(WasmScriptingVM* vm, HostText* host)
                flags,
                floatBits(position.x),
                floatBits(position.y),
-               floatBits(run.advances[glyphIndex])});
+               floatBits(orderedLine.advance(run, glyphIndex))});
           return true;
         });
-    host->lineWords.insert(
-        host->lineWords.end(),
-        {glyphStart,
-         glyphCount - glyphStart,
-         (uint32_t)text.lineDirection(line),
-         orderedLine.firstCodePointIndex(lookup),
-         orderedLine.lastCodePointIndex(lookup),
-         floatBits(orderedLine.startX()),
-         floatBits(text.lineTop(line)),
-         floatBits(orderedLine.y()),
-         floatBits(orderedLine.bottom())});
   }
   // A font no run uses any more gives its handle back, or a text relaid
   // out with a fresh font variant every frame would keep one per frame.
@@ -9250,7 +9736,30 @@ void textAppendImpl(
       size,
       lineHeight,
       letterSpacing,
-      foreground);
+      foreground,
+      host->pendingMarks);
+  host->pendingMarks = RawText::RunMarks();
+}
+
+void textSetMarksImpl(
+    WasmScriptingVM* vm,
+    uint32_t handle,
+    uint32_t highlightHandle,
+    uint32_t underlineHandle,
+    uint32_t strikethroughHandle)
+{
+  auto host = resolveText(vm, handle);
+  if (host == nullptr)
+  {
+    return;
+  }
+  auto paint = [&](uint32_t paintHandle) -> rcp<RenderPaint> {
+    RenderPaint* resolved = resolvePaint(vm, paintHandle);
+    return resolved != nullptr ? ref_rcp(resolved) : nullptr;
+  };
+  host->pendingMarks.highlight = paint(highlightHandle);
+  host->pendingMarks.underline = paint(underlineHandle);
+  host->pendingMarks.strikethrough = paint(strikethroughHandle);
 }
 
 void textClearImpl(WasmScriptingVM* vm, uint32_t handle)
@@ -9302,6 +9811,28 @@ void textDrawImpl(
   host->text.render(renderer, paint != nullptr ? ref_rcp(paint) : nullptr);
 }
 
+void textDrawLinesImpl(
+    WasmScriptingVM* vm,
+    uint32_t handle,
+    uint32_t rendererHandle,
+    uint32_t first,
+    uint32_t last,
+    uint32_t paintHandle)
+{
+  auto host = resolveText(vm, handle);
+  auto renderer = resolveRenderer(vm, rendererHandle);
+  if (host == nullptr || renderer == nullptr)
+  {
+    return;
+  }
+  RenderPaint* paint = resolvePaint(vm, paintHandle);
+  host->text.renderLines(
+      renderer,
+      first,
+      last,
+      paint != nullptr ? ref_rcp(paint) : nullptr);
+}
+
 void textBoundsImpl(
     WasmScriptingVM* vm,
     uint32_t handle,
@@ -9337,7 +9868,7 @@ uint32_t textLinesImpl(
   {
     return 0;
   }
-  buildTextSnapshot(vm, host);
+  buildLineRecords(host);
   return fillOut(host->lineWords, out, outCount);
 }
 
@@ -9352,7 +9883,7 @@ uint32_t textRunsImpl(
   {
     return 0;
   }
-  buildTextSnapshot(vm, host);
+  buildGlyphRecords(vm, host);
   return fillOut(host->runWords, out, outCount);
 }
 
@@ -9367,7 +9898,7 @@ uint32_t textGlyphsImpl(
   {
     return 0;
   }
-  buildTextSnapshot(vm, host);
+  buildGlyphRecords(vm, host);
   return fillOut(host->glyphWords, out, outCount);
 }
 
@@ -9616,6 +10147,24 @@ uint32_t fileDecodeImpl(
 #endif
 }
 
+uint32_t fileDecodeBlobImpl(
+    WasmScriptingVM* vm,
+    uint32_t blob,
+    uint32_t* statusOut,
+    uint32_t statusCount)
+{
+  // The lookup holds the blob while the file is decoded from its bytes.
+  auto found = vm == nullptr
+                   ? nullptr
+                   : SharedRegistry::find<SharedBlob>(blob, vm->sharedOwner());
+  return fileDecodeImpl(
+      vm,
+      found == nullptr ? nullptr : found->bytes(),
+      found == nullptr ? 0 : found->size(),
+      statusOut,
+      statusCount);
+}
+
 void fileReleaseImpl(WasmScriptingVM* vm, uint32_t file)
 {
   releaseHostHandle(vm, file, WasmScriptingVM::HandleTable::Tag::riveFile);
@@ -9647,6 +10196,13 @@ uint32_t fileArtboardNameImpl(
       capacity);
 }
 
+// A rive_file_v1 artboard name for the decoded_file lookups: null for the
+// file's default artboard, else all nameLength bytes, NUL included.
+const char* artboardLookupName(const char* name, uint32_t useDefault)
+{
+  return useDefault != 0 ? nullptr : (name != nullptr ? name : "");
+}
+
 uint32_t fileBindableImpl(
     WasmScriptingVM* vm,
     uint32_t file,
@@ -9659,10 +10215,10 @@ uint32_t fileBindableImpl(
   {
     return 0;
   }
-  std::string named(name, nameLength);
   DecodedBindable decoded = decodedBindable(
       *host->file,
-      useDefault != 0 ? nullptr : named.c_str());
+      artboardLookupName(name, useDefault),
+      nameLength);
   if (decoded.artboard == nullptr)
   {
     return 0;
@@ -9726,6 +10282,33 @@ uint32_t fileBindableIdentityImpl(WasmScriptingVM* vm, uint32_t bindable)
   return host != nullptr ? host->artboard->stableId() : 0;
 }
 
+// RiveFile.artboard: a root the module owns, as rive_artboard_v1 handles an
+// Artboard input's instance, bound to its own file's data.
+uint32_t fileArtboardImpl(
+    WasmScriptingVM* vm,
+    uint32_t file,
+    const char* name,
+    uint32_t nameLength,
+    uint32_t useDefault)
+{
+  auto host = resolveRiveFile(vm, file);
+  if (host == nullptr)
+  {
+    return 0;
+  }
+  DecodedRoot root = decodedRoot(
+      *host->file,
+      artboardLookupName(name, useDefault),
+      nameLength);
+  if (root.artboard == nullptr)
+  {
+    return 0;
+  }
+  return vm->handles().mint(
+      WasmScriptingVM::HandleTable::Tag::artboard,
+      new HostArtboard(host->file, std::move(root)));
+}
+
 // context.bindableArtboard: one of the script's own file's artboards, with no
 // view model of its own, so the host binds it as an authored artboard id.
 uint32_t fileHostBindableImpl(
@@ -9747,10 +10330,10 @@ uint32_t fileHostBindableImpl(
   {
     return 0;
   }
-  std::string named(name, nameLength);
   auto bindable = hostBindableArtboard(
       *object->scriptAsset()->file(),
-      useDefault != 0 ? nullptr : named.c_str());
+      artboardLookupName(name, useDefault),
+      nameLength);
   if (bindable == nullptr)
   {
     return 0;
@@ -9831,6 +10414,41 @@ void netFetchCancelImpl(WasmScriptingVM* vm, uint32_t token)
   }
 }
 
+uint32_t netBodyReadImpl(WasmScriptingVM* vm, uint32_t token)
+{
+  return vm == nullptr ? NetWire::kBodyEnd : vm->readFetchBody(token);
+}
+
+uint32_t netBodyTakeImpl(
+    WasmScriptingVM* vm,
+    uint32_t token,
+    uint8_t* out,
+    uint32_t outByteCount)
+{
+  return vm == nullptr ? 0 : vm->takeFetchBody(token, out, outByteCount);
+}
+
+uint32_t netBodyBlobImpl(WasmScriptingVM* vm, uint32_t token)
+{
+  return vm == nullptr ? 0 : vm->blobFetchBody(token);
+}
+
+void netBodyUnwaitImpl(WasmScriptingVM* vm, uint32_t token)
+{
+  if (vm != nullptr)
+  {
+    vm->unwaitFetchBody(token);
+  }
+}
+
+void netBodyCancelImpl(WasmScriptingVM* vm, uint32_t token)
+{
+  if (vm != nullptr)
+  {
+    vm->cancelFetchBody(token);
+  }
+}
+
 // --- rive_audio_v1 ---------------------------------------------------------
 
 #ifdef WITH_RIVE_AUDIO
@@ -9880,6 +10498,17 @@ uint32_t audioPlaySound(WasmScriptingVM* vm, rcp<AudioSound> sound)
       new HostAudioSound{std::move(sound)});
 }
 
+// The artboard of the scripted object whose hook is running, which owns and
+// stops its sounds as it does its timeline's. Null in a value listener and
+// outside a hook. A promise's handlers run inside whatever settles it: the
+// host's poll, with no caller, or a script's hook, whose caller they keep.
+Artboard* audioOwner(WasmScriptingVM* vm)
+{
+  ScriptedObject* object = vm->caller();
+  Component* component = object == nullptr ? nullptr : object->component();
+  return component == nullptr ? nullptr : component->artboard();
+}
+
 rcp<AudioEngine> audioPlayEngine(WasmScriptingVM* vm, HostAudioSource* host)
 {
   if (host == nullptr)
@@ -9911,7 +10540,9 @@ uint32_t audioPlaySeconds(
   {
     seconds += engine->timeInSeconds();
   }
-  return audioPlaySound(vm, engine->playSeconds(host->source, seconds, 0, 0));
+  return audioPlaySound(
+      vm,
+      engine->playSeconds(host->source, seconds, 0, 0, audioOwner(vm)));
 }
 
 uint32_t audioPlayFrames(
@@ -9931,7 +10562,9 @@ uint32_t audioPlayFrames(
   {
     startTime += engine->timeInFrames();
   }
-  return audioPlaySound(vm, engine->play(host->source, startTime, 0, 0));
+  return audioPlaySound(
+      vm,
+      engine->play(host->source, startTime, 0, 0, audioOwner(vm)));
 }
 #endif
 
@@ -12166,6 +12799,7 @@ void WasmScriptingVM::callDraw(
     int selfRef,
     Renderer* renderer)
 {
+  CallerScope caller(this, object);
   // The handle is scoped to this call; releasing bumps the generation so a
   // stashed renderer goes stale instead of ghost drawing.
   HostRenderer host{renderer};
@@ -12352,6 +12986,8 @@ void WasmScriptingVM::notifyDataValueChanged(uint32_t token)
   {
     return;
   }
+  // The module doesn't say whose listener this is, so no caller.
+  CallerScope caller(this, nullptr);
   uint32_t args[2] = {m_L, token};
   callModule("host_data_value_changed", 2, args);
 }
@@ -12600,9 +13236,10 @@ std::string fetchRejection(
 class WasmFetchListener : public scriptnet::FetchListener
 {
 public:
-  WasmFetchListener(WasmScriptingVM* vm, uint32_t token)
+  WasmFetchListener(WasmScriptingVM* vm, uint32_t token, bool streams)
       : m_vm(vm)
       , m_token(token)
+      , m_streams(streams)
   {}
 
   void onResponse(scriptnet::HttpResponse&& response) override
@@ -12626,9 +13263,20 @@ public:
 
   void onCancel() override { m_vm = nullptr; }
 
+  bool streams() const override { return m_streams; }
+
+  void onBody() override
+  {
+    if (m_vm != nullptr)
+    {
+      m_vm->fetchBodyChanged(m_token);
+    }
+  }
+
 private:
   WasmScriptingVM* m_vm;
   uint32_t m_token;
+  bool m_streams;
 };
 } // namespace
 #endif
@@ -12637,7 +13285,7 @@ bool WasmScriptingVM::startFetch(Span<const uint8_t> wire, uint32_t token)
 {
 #ifdef WITH_RIVE_SCRIPTNET
   // Reusing a live token would leave its first request uncancellable.
-  if (m_pendingFetches.count(token) != 0)
+  if (m_pendingFetches.count(token) != 0 || m_fetchBodies.count(token) != 0)
   {
     return false;
   }
@@ -12653,10 +13301,19 @@ bool WasmScriptingVM::startFetch(Span<const uint8_t> wire, uint32_t token)
   {
     m_netOwnerId = WorkPool::nextOwnerId();
   }
+  // A file a script decoded reaches the cloud as the file that decoded it
+  // does, not the host's endpoint.
+  scriptnet::CloudEndpointId cloud = 0;
+  for (const WasmScriptingVM* vm = this; vm != nullptr && cloud == 0;
+       vm = vm->m_decodedBy)
+  {
+    cloud = vm->m_file != nullptr ? vm->m_file->cloudEndpoint() : 0;
+  }
   m_pendingFetches[token] = scriptnet::fetch(
       m_netOwnerId,
       std::move(request),
-      make_rcp<WasmFetchListener>(this, token));
+      make_rcp<WasmFetchListener>(this, token, m_fetchStreamBody),
+      cloud);
   return true;
 #else
   (void)wire;
@@ -12693,9 +13350,24 @@ void WasmScriptingVM::resolveFetch(
     return;
   }
   // Cancelled while held.
-  if (m_pendingFetches.erase(token) == 0 || !valid())
+  auto pending = m_pendingFetches.find(token);
+  if (pending == m_pendingFetches.end())
   {
     return;
+  }
+  uint32_t request = pending->second;
+  m_pendingFetches.erase(pending);
+  if (!valid())
+  {
+#ifdef WITH_RIVE_SCRIPTNET
+    // Nothing will read its body.
+    scriptnet::cancel(request);
+#endif
+    return;
+  }
+  if (m_fetchStreamBody)
+  {
+    m_fetchBodies[token].request = request;
   }
   auto tooLarge = [&](const char* message) {
 #ifdef WITH_RIVE_SCRIPTNET
@@ -12707,10 +13379,19 @@ void WasmScriptingVM::resolveFetch(
     (void)message;
 #endif
   };
+  // A module from before blob bodies gets the body through copies that
+  // cannot fail cleanly, so it keeps the ceiling bodies had then.
+  constexpr size_t kInlineBodyBytes = 64 << 20;
+  if (!m_fetchBlobBody && !m_fetchStreamBody &&
+      response.body.size() > kInlineBodyBytes)
+  {
+    tooLarge("the response body is larger than this file's scripts can take");
+    return;
+  }
   // The body stays in the host, so it reaches a lane without ever entering
   // module memory.
   uint32_t body = 0;
-  if (m_fetchBlobBody)
+  if (m_fetchBlobBody && !m_fetchStreamBody)
   {
     uint64_t size = response.body.size();
     uint64_t owner = sharedCreator(this, size, true, true, body);
@@ -12739,6 +13420,7 @@ void WasmScriptingVM::resolveFetch(
     {
       SharedRegistry::release(body, sharedOwner());
     }
+    cancelFetchBody(token);
     tooLarge("the response does not fit in script memory");
     return;
   }
@@ -12784,13 +13466,285 @@ void WasmScriptingVM::deliverFetchFailure(
   asyncWorkDelivered();
 }
 
+uint32_t WasmScriptingVM::readFetchBody(uint32_t token)
+{
+#ifdef WITH_RIVE_SCRIPTNET
+  auto it = m_fetchBodies.find(token);
+  if (it != m_fetchBodies.end())
+  {
+    FetchBody& body = it->second;
+    if (!body.failure.empty())
+    {
+      failFetchBody(token, body.failure);
+      return 0;
+    }
+    if (!body.chunk.empty())
+    {
+      return (uint32_t)body.chunk.size();
+    }
+    scriptnet::NetError error;
+    switch (scriptnet::readBody(body.request, &body.chunk, &error))
+    {
+      case scriptnet::BodyState::Data:
+        return (uint32_t)body.chunk.size();
+      case scriptnet::BodyState::Pending:
+        body.awaited = true;
+        return 0;
+      case scriptnet::BodyState::End:
+        m_fetchBodies.erase(it);
+        break;
+      case scriptnet::BodyState::Failed:
+        failFetchBody(token, error);
+        return 0;
+    }
+  }
+#else
+  (void)token;
+#endif
+  return NetWire::kBodyEnd;
+}
+
+uint32_t WasmScriptingVM::takeFetchBody(
+    uint32_t token,
+    uint8_t* out,
+    uint32_t capacity)
+{
+  auto it = m_fetchBodies.find(token);
+  if (it == m_fetchBodies.end())
+  {
+    return 0;
+  }
+  std::vector<uint8_t> chunk = std::move(it->second.chunk);
+  it->second.chunk.clear();
+  uint32_t count = (uint32_t)std::min<size_t>(capacity, chunk.size());
+  memcpy(out, chunk.data(), count);
+  return count;
+}
+
+uint32_t WasmScriptingVM::blobFetchBody(uint32_t token)
+{
+  auto it = m_fetchBodies.find(token);
+  if (it == m_fetchBodies.end())
+  {
+#ifdef WITH_RIVE_SCRIPTNET
+    failFetchBody(
+        token,
+        {scriptnet::NetErrorCode::Aborted,
+         "the response is no longer being read"});
+#endif
+    return 0;
+  }
+  it->second.gathers = true;
+  return gatherFetchBody(token);
+}
+
+uint32_t WasmScriptingVM::gatherFetchBody(uint32_t token)
+{
+#ifdef WITH_RIVE_SCRIPTNET
+  FetchBody& body = m_fetchBodies[token];
+  if (!body.failure.empty())
+  {
+    failFetchBody(token, body.failure);
+    return 0;
+  }
+  // Past either, the rest is not worth downloading.
+  uint32_t limit = std::min(
+      scriptnet::limits().maxResponseBodyBytes,
+      kSharedMaxBytes);
+  for (;;)
+  {
+    if (!body.chunk.empty())
+    {
+      body.gatheredBytes += body.chunk.size();
+      body.gathered.push_back(std::move(body.chunk));
+      body.chunk.clear();
+    }
+    if (body.gatheredBytes > limit)
+    {
+      scriptnet::cancel(body.request);
+      failFetchBody(
+          token,
+          {scriptnet::NetErrorCode::TooLarge,
+           "the response body is larger than " + std::to_string(limit) +
+               " bytes"});
+      return 0;
+    }
+    scriptnet::NetError error;
+    scriptnet::BodyState state = scriptnet::readBody(
+        body.request,
+        &body.chunk,
+        &error);
+    if (state == scriptnet::BodyState::Data)
+    {
+      continue;
+    }
+    if (state == scriptnet::BodyState::Pending)
+    {
+      body.awaited = true;
+      return 0;
+    }
+    if (state == scriptnet::BodyState::Failed)
+    {
+      failFetchBody(token, error);
+      return 0;
+    }
+    break;
+  }
+  // The body stays in the host, so it reaches a lane without ever entering
+  // module memory.
+  uint32_t blob = 0;
+  uint64_t size = body.gatheredBytes;
+  uint64_t owner = sharedCreator(this, size, true, true, blob);
+  if (owner != 0)
+  {
+    auto made = make_rcp<SharedBlob>((uint32_t)size);
+    uint32_t at = 0;
+    for (std::vector<uint8_t>& part : body.gathered)
+    {
+      made->write(at, Span<const uint8_t>(part.data(), part.size()));
+      at += (uint32_t)part.size();
+      // Freed as it is copied, so the two never both stand whole for long.
+      std::vector<uint8_t>().swap(part);
+    }
+    blob = sharedCreated(this, owner, size, std::move(made));
+  }
+  if (!isSharedId(blob))
+  {
+    failFetchBody(
+        token,
+        {scriptnet::NetErrorCode::TooLarge,
+         "the response body does not fit in shared memory"});
+    return 0;
+  }
+  m_fetchBodies.erase(token);
+  return blob;
+#else
+  (void)token;
+  return 0;
+#endif
+}
+
+void WasmScriptingVM::unwaitFetchBody(uint32_t token)
+{
+  auto it = m_fetchBodies.find(token);
+  if (it == m_fetchBodies.end())
+  {
+    return;
+  }
+  it->second.awaited = false;
+#ifdef WITH_RIVE_SCRIPTNET
+  scriptnet::forgetRead(it->second.request);
+#endif
+}
+
+void WasmScriptingVM::cancelFetchBody(uint32_t token)
+{
+  auto it = m_fetchBodies.find(token);
+  if (it == m_fetchBodies.end())
+  {
+    return;
+  }
+  uint32_t request = it->second.request;
+  m_fetchBodies.erase(it);
+#ifdef WITH_RIVE_SCRIPTNET
+  scriptnet::cancel(request);
+#else
+  (void)request;
+#endif
+}
+
+void WasmScriptingVM::fetchBodyChanged(uint32_t token)
+{
+  if (inModuleCall())
+  {
+    holdOutcome([this, token] { fetchBodyChanged(token); });
+    return;
+  }
+  auto it = m_fetchBodies.find(token);
+  // The module stopped waiting: what arrived stays for whoever asks next.
+  if (it == m_fetchBodies.end() || !it->second.awaited)
+  {
+    return;
+  }
+  it->second.awaited = false;
+  if (!valid())
+  {
+    return;
+  }
+  if (!it->second.gathers)
+  {
+    deliverFetchBody(token, (uint32_t)NetWire::BodyEvent::changed, 0, "");
+    return;
+  }
+  uint32_t blob = gatherFetchBody(token);
+  if (blob != 0)
+  {
+    deliverFetchBody(token, (uint32_t)NetWire::BodyEvent::blob, blob, "");
+  }
+}
+
+#ifdef WITH_RIVE_SCRIPTNET
+void WasmScriptingVM::failFetchBody(
+    uint32_t token,
+    const scriptnet::NetError& error)
+{
+  failFetchBody(token, fetchRejection(error.code, error.message));
+}
+
+void WasmScriptingVM::failFetchBody(uint32_t token, std::string message)
+{
+  auto it = m_fetchBodies.find(token);
+  if (it != m_fetchBodies.end())
+  {
+    // A wait cancelled before it hears this leaves it for the next.
+    FetchBody failed;
+    failed.request = it->second.request;
+    failed.awaited = true;
+    failed.failure = message;
+    it->second = std::move(failed);
+  }
+  // Told on a later poll: this can be reached from inside the module's call.
+  holdOutcome([this, token, message] {
+    auto it = m_fetchBodies.find(token);
+    if (it != m_fetchBodies.end())
+    {
+      if (!it->second.awaited)
+      {
+        return;
+      }
+      m_fetchBodies.erase(it);
+    }
+    if (valid())
+    {
+      deliverFetchBody(token, (uint32_t)NetWire::BodyEvent::failed, 0, message);
+    }
+  });
+}
+#endif
+
+void WasmScriptingVM::deliverFetchBody(
+    uint32_t token,
+    uint32_t event,
+    uint32_t value,
+    const std::string& message)
+{
+  uint32_t messagePtr = message.empty() ? 0 : guestString(message.c_str());
+  uint32_t args[5] = {m_L, token, event, value, messagePtr};
+  callModule("host_fetch_body", 5, args);
+  if (messagePtr != 0)
+  {
+    guestFree(messagePtr);
+  }
+  asyncWorkDelivered();
+}
+
 bool WasmScriptingVM::inModuleCall() const { return m_callDepth != 0; }
 
 void WasmScriptingVM::holdOutcome(std::function<void()> deliver)
 {
   if (m_heldOutcomes.empty())
   {
-    VMPollList::join(m_holdingList, t_holdingVMs, this);
+    VMPollList::join(m_holdingList, holdingVMs(), this);
   }
   m_heldOutcomes.push_back(std::move(deliver));
 }
@@ -12865,7 +13819,7 @@ void WasmScriptingVM::poison()
 
 void WasmScriptingVM::deliverAllLaneOutput()
 {
-  t_laneVMs->deliver([](WasmScriptingVM* vm) {
+  laneVMs()->deliver([](WasmScriptingVM* vm) {
     // At a poll no module call is live, so workers without threads may
     // run here.
     if (vm->m_workers != nullptr)
@@ -12891,8 +13845,8 @@ static void printLaneLine(
 void WasmScriptingVM::watchLanes()
 {
   // Its lanes start only from one thread, whose polls reach their output.
-  assert(m_laneList == nullptr || m_laneList == t_laneVMs);
-  VMPollList::join(m_laneList, t_laneVMs, this);
+  assert(m_laneList == nullptr || m_laneList == laneVMs());
+  VMPollList::join(m_laneList, laneVMs(), this);
   if (m_printFromAnyThread)
   {
     watchStalls();
@@ -13287,6 +14241,13 @@ void WasmScriptingVM::deliverLaneOutput()
 
 bool WasmScriptingVM::hasPendingAsyncWork() const
 {
+  for (const auto& body : m_fetchBodies)
+  {
+    if (body.second.awaited)
+    {
+      return true;
+    }
+  }
   // A started job keeps hosts ticking until the script can see it finish,
   // and a worker only while it needs a step, never for being alive.
   return !m_pendingDecodes.empty() || !m_pendingFetches.empty() ||
@@ -13352,20 +14313,20 @@ void WasmScriptingVM::deliverHeldOutcomes()
 
 void WasmScriptingVM::deliverAllHeldOutcomes()
 {
-  t_holdingVMs->deliver([](WasmScriptingVM* vm) { vm->deliverHeldOutcomes(); });
+  holdingVMs()->deliver([](WasmScriptingVM* vm) { vm->deliverHeldOutcomes(); });
 }
 
 bool WasmScriptingVM::hasPendingAsyncWorkOnThread()
 {
   {
-    VMPollList::Lock lock(*t_holdingVMs);
-    if (!t_holdingVMs->vms.empty())
+    VMPollList::Lock lock(*holdingVMs());
+    if (!holdingVMs()->vms.empty())
     {
       return true;
     }
   }
-  VMPollList::Lock lock(*t_laneVMs);
-  for (WasmScriptingVM* vm : t_laneVMs->vms)
+  VMPollList::Lock lock(*laneVMs());
+  for (WasmScriptingVM* vm : laneVMs()->vms)
   {
     if (vm->hasPendingAsyncWork())
     {
@@ -13940,6 +14901,7 @@ void WasmScriptingVM::noteModuleExport(const char* name)
   m_fuelBudget |= strcmp(name, "__riveFuelCheck") == 0;
   m_fuelShift |= strcmp(name, "__riveFuelShift") == 0;
   m_fetchBlobBody |= strcmp(name, "__riveFetchBlobBody") == 0;
+  m_fetchStreamBody |= strcmp(name, "__riveFetchStreamBody") == 0;
 }
 
 bool WasmScriptingVM::bootModule()
@@ -14367,36 +15329,65 @@ uint32_t WasmScriptingVM::frameMajors()
   return m_frameMajorsProbe ? callModule("__riveFrameMajors", 0, nullptr) : 0;
 }
 
+static void countHandleKinds(
+    const WasmScriptingVM::HandleTable& handles,
+    uint32_t* counts)
+{
+  using Tag = WasmScriptingVM::HandleTable::Tag;
+  std::fill_n(counts, (size_t)Tag::count, 0u);
+  for (const WasmScriptingVM::HandleTable::Slot& slot : handles.slots)
+  {
+    if (slot.tag != Tag::empty)
+    {
+      counts[(size_t)slot.tag]++;
+    }
+  }
+}
+
 const char* WasmScriptingVM::handleLeakWarning()
 {
   if (!m_handleWatch || !m_advancedOnce)
   {
     return nullptr;
   }
-  uint32_t live = (uint32_t)m_handles.live();
+  // Biased by one so a zero-handle module still records its baseline.
+  uint32_t live = (uint32_t)m_handles.live() + 1;
   if (m_handleBaselineLive == 0)
   {
-    // Bias by one so a zero-handle module still records its baseline.
-    m_handleBaselineLive = live + 1;
+    m_handleBaselineLive = live;
+    m_handleFirstLive = live;
+    countHandleKinds(m_handles, m_handleBaselineKinds);
     return nullptr;
   }
   m_handleFrames++;
-  // Hundreds of handles past warmup over two seconds of frames is a
-  // per-frame mint with no release, not a working set.
+  // A rise past the warn count leaks if it keeps rising for several windows.
+  // One that holds for a window after its first is working set, up to the cap.
   constexpr uint32_t kHandleWarnCount = 512;
-  constexpr uint32_t kHandleWarnMinFrames = 120;
-  if (live + 1 < m_handleBaselineLive + kHandleWarnCount)
+  constexpr uint32_t kHandleWindowFrames = 120;
+  constexpr uint8_t kHandleRisingWindows = 4;
+  constexpr uint32_t kHandleHoldSlack = 64;
+  constexpr uint32_t kHandleWorkingSetCap = 4096;
+  if (live < m_handleBaselineLive + kHandleWarnCount)
   {
+    m_handleWindowLive = 0;
     m_handleCollects = 0;
     return nullptr;
   }
-  if (m_handleFrames < kHandleWarnMinFrames)
+  if (m_handleWindowLive == 0)
+  {
+    m_handleWindowLive = live;
+    m_handleWindowFrames = 0;
+    m_handleRisingWindows = 0;
+    m_handleWindowCollected = false;
+    return nullptr;
+  }
+  if (++m_handleWindowFrames < kHandleWindowFrames)
   {
     return nullptr;
   }
   // Wrappers that outlived a boundary die in the old region, which only
   // a major sweeps, and its size trigger cannot see the host side of a
-  // handle. Ask for one and only warn if the growth survives it. A bake
+  // handle. Ask for one and judge only the growth that survives it. A bake
   // without the majors counter cannot say when that is, so it stays quiet.
   if (m_collectedRuntime && !m_frameMajorsProbe)
   {
@@ -14421,37 +15412,64 @@ const char* WasmScriptingVM::handleLeakWarning()
     }
   }
   m_handleCollects = 0;
-  // Re-arm so a leaking session keeps warning every 512 handles.
-  uint32_t grown = live + 1 - m_handleBaselineLive;
-  uint32_t frames = m_handleFrames;
-  m_handleBaselineLive = live + 1;
-  m_handleFrames = 0;
-  uint32_t counts[(size_t)HandleTable::Tag::count] = {0};
-  for (const HandleTable::Slot& slot : m_handles.slots)
+  bool rising = live >= m_handleWindowLive + kHandleHoldSlack;
+  // A window opened on dead wrappers would read a leak as holding, so only
+  // one opened on a count that survived the collections may hold.
+  if ((rising && ++m_handleRisingWindows < kHandleRisingWindows) ||
+      (!rising && !m_handleWindowCollected))
   {
-    if (slot.tag != HandleTable::Tag::empty)
-    {
-      counts[(size_t)slot.tag]++;
-    }
+    m_handleWindowLive = live;
+    m_handleWindowFrames = 0;
+    m_handleWindowCollected = true;
+    return nullptr;
   }
+  uint32_t grown = live - m_handleBaselineLive;
+  uint32_t frames = m_handleFrames;
+  m_handleBaselineLive = live;
+  m_handleFrames = 0;
+  m_handleWindowLive = 0;
+  uint32_t counts[(size_t)HandleTable::Tag::count];
+  countHandleKinds(m_handles, counts);
   size_t top = 0;
-  for (size_t i = 1; i < sizeof(counts) / sizeof(counts[0]); i++)
+  uint32_t topGrowth = 0;
+  for (size_t i = 1; i < (size_t)HandleTable::Tag::count; i++)
   {
-    if (counts[i] > counts[top])
+    uint32_t growth = counts[i] > m_handleBaselineKinds[i]
+                          ? counts[i] - m_handleBaselineKinds[i]
+                          : 0;
+    if (growth > topGrowth)
     {
       top = i;
+      topGrowth = growth;
     }
   }
-  char buffer[256];
+  memcpy(m_handleBaselineKinds, counts, sizeof(counts));
+  if (!rising && live <= m_handleFirstLive + kHandleWorkingSetCap)
+  {
+    return nullptr;
+  }
+  // Past the cap, the steps taken as working set may be the leak too.
+  char sinceFirst[48] = {0};
+  if (!rising)
+  {
+    snprintf(
+        sinceFirst,
+        sizeof(sinceFirst),
+        ", %u since its first frame",
+        live - m_handleFirstLive);
+  }
+  char buffer[320];
   snprintf(
       buffer,
       sizeof(buffer),
-      "script leaked %u host handles over %u frames (most: %u %s); "
+      "script leaked %u host handles over %u frames (most: %u %s)%s; "
       "resources created per frame need release() or finish().%s",
       grown,
       frames,
-      counts[top],
+      // A kind released since the baseline lets another grow past the total.
+      std::min(topGrowth, grown),
       handleTagName((HandleTable::Tag)top),
+      sinceFirst,
       kLeakWarnOffHint);
   m_leakWarning = buffer;
   return m_leakWarning.c_str();
@@ -14501,16 +15519,23 @@ const std::vector<uint8_t>* WasmScriptingVM::findShaderRstb(
   {
     return &it->second;
   }
-  // Registered names are library-mangled paths; scripts ask by short name.
+  // The first in order of the keys that answer, so every run gives the
+  // same one.
+  const std::pair<const std::string, std::vector<uint8_t>>* found = nullptr;
   for (const auto& entry : m_shaderRstbs)
   {
-    size_t slash = entry.first.rfind('/');
-    if (slash != std::string::npos && entry.first.substr(slash + 1) == name)
+    std::string_view path = entry.first;
+    size_t slash = path.rfind('/');
+    if (answersTo(
+            path,
+            slash == std::string_view::npos ? path : path.substr(slash + 1),
+            name) &&
+        (found == nullptr || entry.first < found->first))
     {
-      return &entry.second;
+      found = &entry;
     }
   }
-  return nullptr;
+  return found != nullptr ? &found->second : nullptr;
 }
 #endif
 
@@ -14585,6 +15610,8 @@ void WasmScriptingVM::releaseRef(int ref)
     m_contextObjects.erase(it);
   }
   m_inputSlots.erase(ref);
+  // The dispose hook can run inside another script's hook, so no caller.
+  CallerScope caller(this, nullptr);
   uint32_t args[2] = {m_L, (uint32_t)ref};
   // Listeners owned by this script instance stop immediately, mirroring the
   // Luau backend's tracked property dispose.
@@ -14598,6 +15625,7 @@ int WasmScriptingVM::instantiate(
     int* outContextRef,
     ScriptedContext** outContextPtr)
 {
+  CallerScope caller(this, object);
   uint32_t objectHandle = m_handles.mint(HandleTable::Tag::object, object);
   uint32_t args[3] = {m_L, (uint32_t)generatorRef, objectHandle};
   int selfRef = (int)callModule("host_obj_instantiate", 3, args);
@@ -14627,6 +15655,7 @@ ScriptBackend::InitResult WasmScriptingVM::callUserInit(
     int selfRef,
     int contextRef)
 {
+  CallerScope caller(this, object);
   double args[3] = {(double)m_L, (double)selfRef, (double)contextRef};
   double status = 0;
   // An init can run a nested one; each reads only its own misses.
@@ -14657,6 +15686,7 @@ bool WasmScriptingVM::callAdvance(
     int selfRef,
     float elapsedSeconds)
 {
+  CallerScope caller(this, object);
   double args[3] = {(double)m_L, (double)selfRef, elapsedSeconds};
   double keepGoing = 0;
   if (callF64("host_obj_advance", args, 3, &keepGoing) != CallOutcome::ok)
@@ -14669,6 +15699,7 @@ bool WasmScriptingVM::callAdvance(
 
 void WasmScriptingVM::callUpdate(ScriptedObject* object, int selfRef)
 {
+  CallerScope caller(this, object);
   // Marks issued during update must not re-arm it, like the Luau backend.
   object->setInUpdatePhase(true);
   uint32_t args[2] = {m_L, (uint32_t)selfRef};
@@ -14681,6 +15712,7 @@ void WasmScriptingVM::callTrigger(
     int selfRef,
     const char* name)
 {
+  CallerScope caller(this, object);
   uint32_t arg = 0;
   uint32_t owned = 0;
   if (!inputArg(selfRef, name, arg, owned))
@@ -14700,6 +15732,7 @@ bool WasmScriptingVM::callNumberMethod(
     size_t argCount,
     float* outResult)
 {
+  CallerScope caller(this, object);
   GuestName nameCopy(this, name);
   uint32_t namePtr = nameCopy.ptr;
   if (namePtr == 0)
@@ -14731,6 +15764,7 @@ bool WasmScriptingVM::callBooleanMethod(
     int selfRef,
     const char* name)
 {
+  CallerScope caller(this, object);
   GuestName nameCopy(this, name);
   uint32_t namePtr = nameCopy.ptr;
   if (namePtr == 0)
@@ -14749,6 +15783,7 @@ bool WasmScriptingVM::callPathEffectUpdate(
     const ShapePaint* shapePaint,
     RawPath* outPath)
 {
+  CallerScope caller(this, object);
   if (!valid() || shapePaint == nullptr || outPath == nullptr)
   {
     return false;
@@ -14798,6 +15833,7 @@ bool WasmScriptingVM::callPathEffectUpdate(
     TransformComponent* shape,
     RawPath* outPath)
 {
+  CallerScope caller(this, object);
   if (!valid() || outPath == nullptr)
   {
     return false;
@@ -14829,6 +15865,7 @@ bool WasmScriptingVM::callPathEffectUpdate(
     uint32_t shape,
     RawPath* outPath)
 {
+  CallerScope caller(this, object);
   if (!valid() || outPath == nullptr)
   {
     return false;
@@ -14894,6 +15931,11 @@ bool WasmScriptingVM::callPathEffectWithNode(
 
 void WasmScriptingVM::releaseScopedNodes(size_t from)
 {
+  // The outermost call's end may have released these already.
+  if (from >= m_scopedNodes.size())
+  {
+    return;
+  }
   for (size_t i = from; i < m_scopedNodes.size(); i++)
   {
     uint32_t handle = m_scopedNodes[i];
@@ -14914,6 +15956,7 @@ bool WasmScriptingVM::callDataConvert(
     DataValue* input,
     ScriptDataResult* outResult)
 {
+  CallerScope caller(this, object);
   if (!valid() || input == nullptr)
   {
     return false;
@@ -14997,6 +16040,7 @@ bool WasmScriptingVM::callPointerEvent(
     float timeStamp,
     HitResult* outResult)
 {
+  CallerScope caller(this, object);
   if (!valid())
   {
     return false;
@@ -15031,6 +16075,7 @@ bool WasmScriptingVM::callScrollEvent(
     float timeStamp,
     HitResult* outResult)
 {
+  CallerScope caller(this, object);
   if (!valid())
   {
     return false;
@@ -15058,6 +16103,7 @@ bool WasmScriptingVM::callKeyboardEvent(
     bool isPressed,
     bool isRepeat)
 {
+  CallerScope caller(this, object);
   if (!valid())
   {
     return false;
@@ -15077,6 +16123,7 @@ bool WasmScriptingVM::callTextEvent(
     int selfRef,
     const std::string& text)
 {
+  CallerScope caller(this, object);
   if (!valid())
   {
     return false;
@@ -15102,6 +16149,7 @@ bool WasmScriptingVM::callGamepadEvent(
     const char* method,
     const ListenerInvocation& invocation)
 {
+  CallerScope caller(this, object);
   if (!valid())
   {
     return false;
@@ -15135,14 +16183,15 @@ bool WasmScriptingVM::callGamepadEvent(
   return result != 0;
 }
 
-void WasmScriptingVM::callListenerPerform(
+HitResult WasmScriptingVM::callListenerPerform(
     ScriptedObject* object,
     int selfRef,
     const ListenerInvocation& invocation)
 {
+  CallerScope caller(this, object);
   if (!valid())
   {
-    return;
+    return HitResult::none;
   }
   ListenerWire wire;
   wire.kind = (uint32_t)invocation.kind();
@@ -15200,7 +16249,7 @@ void WasmScriptingVM::callListenerPerform(
   uint32_t dataPtr = callModule("malloc", 1, sizeArgs);
   if (dataPtr == 0)
   {
-    return;
+    return HitResult::none;
   }
   uint8_t* out = (uint8_t*)resolveModulePtr(dataPtr, byteCount);
   memcpy(out, &wire, sizeof(wire));
@@ -15213,8 +16262,16 @@ void WasmScriptingVM::callListenerPerform(
     writeGamepadPayload(out + sizeof(wire), gamepad, snapshot);
   }
   uint32_t args[4] = {m_L, (uint32_t)selfRef, dataPtr, byteCount};
-  callModule("host_obj_listener_perform", 4, args);
+  // 0 when the pointer, key or text event saw no hit (or the module
+  // predates the result), else 1 + HitResult, matching
+  // host_obj_pointer_event.
+  uint32_t result = callModule("host_obj_listener_perform", 4, args);
   guestFree(dataPtr);
+  if (result == 0 || result > 1 + (uint32_t)HitResult::hitOpaque)
+  {
+    return HitResult::none;
+  }
+  return (HitResult)(result - 1);
 }
 
 // A module predating Transition cannot draw the incoming child, so the
@@ -15252,6 +16309,7 @@ void WasmScriptingVM::callTransitionChanged(
     const TransitionChildRef& to,
     int direction)
 {
+  CallerScope caller(this, object);
   if (!valid())
   {
     return;
@@ -15272,6 +16330,7 @@ void WasmScriptingVM::callTransitionDraw(
     const TransitionChildRef& from,
     const TransitionChildRef& to)
 {
+  CallerScope caller(this, object);
   if (!valid())
   {
     return;
@@ -15294,6 +16353,7 @@ void WasmScriptingVM::callLayoutResize(
     int selfRef,
     Vec2D size)
 {
+  CallerScope caller(this, object);
   if (!valid())
   {
     return;
@@ -15317,6 +16377,7 @@ bool WasmScriptingVM::callLayoutMeasure(
     int selfRef,
     Vec2D* outSize)
 {
+  CallerScope caller(this, object);
   if (!valid())
   {
     return false;
@@ -15397,8 +16458,13 @@ bool WasmScriptingVM::inputArg(
   return true;
 }
 
-void WasmScriptingVM::setInputBoolean(int selfRef, const char* name, bool value)
+void WasmScriptingVM::setInputBoolean(
+    int selfRef,
+    const char* name,
+    ScriptedObject* object,
+    bool value)
 {
+  CallerScope caller(this, object);
   uint32_t arg = 0;
   uint32_t owned = 0;
   if (!inputArg(selfRef, name, arg, owned))
@@ -15410,8 +16476,13 @@ void WasmScriptingVM::setInputBoolean(int selfRef, const char* name, bool value)
   guestFree(owned);
 }
 
-void WasmScriptingVM::setInputNumber(int selfRef, const char* name, float value)
+void WasmScriptingVM::setInputNumber(
+    int selfRef,
+    const char* name,
+    ScriptedObject* object,
+    float value)
 {
+  CallerScope caller(this, object);
   uint32_t arg = 0;
   uint32_t owned = 0;
   if (!inputArg(selfRef, name, arg, owned))
@@ -15427,8 +16498,10 @@ void WasmScriptingVM::setInputNumber(int selfRef, const char* name, float value)
 void WasmScriptingVM::setInputUnsigned(
     int selfRef,
     const char* name,
+    ScriptedObject* object,
     uint32_t value)
 {
+  CallerScope caller(this, object);
   uint32_t arg = 0;
   uint32_t owned = 0;
   if (!inputArg(selfRef, name, arg, owned))
@@ -15446,8 +16519,10 @@ void WasmScriptingVM::setInputUnsigned(
 void WasmScriptingVM::setInputString(
     int selfRef,
     const char* name,
+    ScriptedObject* object,
     const char* value)
 {
+  CallerScope caller(this, object);
   uint32_t arg = 0;
   uint32_t owned = 0;
   if (!inputArg(selfRef, name, arg, owned))
@@ -15467,8 +16542,10 @@ void WasmScriptingVM::setInputString(
 void WasmScriptingVM::setInputViewModel(
     int selfRef,
     const char* name,
+    ScriptedObject* object,
     ViewModelInstanceValue* value)
 {
+  CallerScope caller(this, object);
   if (!valid() || value == nullptr)
   {
     return;
@@ -15515,12 +16592,41 @@ void WasmScriptingVM::setInputViewModel(
   }
 }
 
+void WasmScriptingVM::setInputNodeRef(
+    int selfRef,
+    const char* name,
+    ScriptedObject* object,
+    uint32_t id)
+{
+  if (!valid() || object == nullptr)
+  {
+    return;
+  }
+  // The handle instantiate minted for the object, which its Context holds.
+  auto found = m_contextObjects.find(object->m_context);
+  if (found == m_contextObjects.end())
+  {
+    return;
+  }
+  uint32_t arg = 0;
+  uint32_t owned = 0;
+  if (!inputArg(selfRef, name, arg, owned))
+  {
+    return;
+  }
+  // Modules built before NodeRef have no such export, and no such input.
+  uint32_t args[5] = {m_L, (uint32_t)selfRef, arg, found->second, id};
+  callModule("host_obj_set_node_ref", 5, args);
+  guestFree(owned);
+}
+
 void WasmScriptingVM::setInputArtboard(
     int selfRef,
     const char* name,
     ScriptedObject* object,
     Artboard* artboard)
 {
+  CallerScope caller(this, object);
   if (!valid() || object == nullptr || object->scriptAsset() == nullptr ||
       object->scriptAsset()->file() == nullptr || artboard == nullptr)
   {
