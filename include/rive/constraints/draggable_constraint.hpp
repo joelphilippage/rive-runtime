@@ -107,6 +107,7 @@ public:
 
   DraggableConstraint* constraint() { return m_constraint; }
   DraggableProxy* scrollProxy() override { return m_draggable; }
+  Component* scrollContent() override;
 
   bool canEarlyOut(Component* drawable) override { return false; }
 

@@ -1385,6 +1385,26 @@ public:
     return (isOpaque || m_drawable->isTargetOpaque()) && hitTest(position);
   }
 
+  bool scrollViewContains(Component* component) override
+  {
+    for (auto listenerGroup : listeners)
+    {
+      auto content = listenerGroup->scrollContent();
+      if (content == nullptr)
+      {
+        continue;
+      }
+      for (Component* c = component; c != nullptr; c = c->parent())
+      {
+        if (c == content)
+        {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   bool scrollGestureActive() override
   {
     for (auto listenerGroup : listeners)
@@ -3428,22 +3448,30 @@ HitResult StateMachineInstance::updateListeners(
   }
   bool hitSomething = false;
   bool hitOpaque = false;
+  // The top-most opaque hit. A scroll view whose content holds it still
+  // hears the pointer, so a drag that starts on a button in a list scrolls
+  // the list (its dragStart pass turns the button's pointer off).
+  Component* opaqueComponent = nullptr;
   // Process the events
   for (const auto& hitShape : m_hitComponents)
   {
+    bool passesOpaque = hitOpaque && opaqueComponent != nullptr &&
+                        hitShape->scrollViewContains(opaqueComponent);
     HitResult hitResult = hitShape->processEvent(
         position,
         hitType,
-        !m_inPointerMiss && !hitOpaque && !contentsCollapsed,
+        !m_inPointerMiss && (!hitOpaque || passesOpaque) &&
+            !contentsCollapsed,
         timeStamp,
         pointerId,
         button);
     if (hitResult != HitResult::none)
     {
       hitSomething = true;
-      if (hitResult == HitResult::hitOpaque)
+      if (hitResult == HitResult::hitOpaque && !hitOpaque)
       {
         hitOpaque = true;
+        opaqueComponent = hitShape->component();
       }
     }
   }
@@ -4139,8 +4167,15 @@ HitResult StateMachineInstance::pointerScroll(
     // One that declines, like a script that never calls hit, passes the
     // event on. An opaque hit that cannot scroll ends the walk, as it
     // would for a pointer: nothing behind it may take the event.
+    // Past an opaque hit, only the scroll views whose content holds it
+    // still get a turn: the wheel scrolls a list under its buttons.
+    Component* occluder = nullptr;
     for (const auto& hitShape : m_hitComponents)
     {
+      if (occluder != nullptr && !hitShape->scrollViewContains(occluder))
+      {
+        continue;
+      }
       if (hitShape->wantsScroll(position, mapped))
       {
         result = hitShape
@@ -4151,9 +4186,9 @@ HitResult StateMachineInstance::pointerScroll(
           break;
         }
       }
-      if (hitShape->occludesScroll(position))
+      if (occluder == nullptr && hitShape->occludesScroll(position))
       {
-        break;
+        occluder = hitShape->component();
       }
     }
   }
@@ -4173,15 +4208,22 @@ bool StateMachineInstance::wantsScroll(Vec2D position, const ScrollEvent& event)
   {
     return false;
   }
+  // See pointerScroll: an opaque hit only hides the scroll views that
+  // don't hold it.
+  Component* occluder = nullptr;
   for (const auto& hitShape : m_hitComponents)
   {
+    if (occluder != nullptr && !hitShape->scrollViewContains(occluder))
+    {
+      continue;
+    }
     if (hitShape->wantsScroll(position, mapped))
     {
       return true;
     }
-    if (hitShape->occludesScroll(position))
+    if (occluder == nullptr && hitShape->occludesScroll(position))
     {
-      return false;
+      occluder = hitShape->component();
     }
   }
   return false;
@@ -4197,15 +4239,22 @@ bool StateMachineInstance::hasScrollTargetAt(Vec2D position)
   {
     return false;
   }
+  // See pointerScroll: an opaque hit only hides the scroll views that
+  // don't hold it.
+  Component* occluder = nullptr;
   for (const auto& hitShape : m_hitComponents)
   {
+    if (occluder != nullptr && !hitShape->scrollViewContains(occluder))
+    {
+      continue;
+    }
     if (hitShape->hasScrollTarget(position))
     {
       return true;
     }
-    if (hitShape->occludesScroll(position))
+    if (occluder == nullptr && hitShape->occludesScroll(position))
     {
-      return false;
+      occluder = hitShape->component();
     }
   }
   return false;

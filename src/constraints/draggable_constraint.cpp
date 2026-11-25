@@ -2,6 +2,7 @@
 #include "rive/animation/state_machine_listener_single.hpp"
 #include "rive/component.hpp"
 #include "rive/constraints/draggable_constraint.hpp"
+#include "rive/constraints/scrolling/scroll_constraint.hpp"
 
 using namespace rive;
 
@@ -30,6 +31,17 @@ std::vector<ListenerGroupWithTargets*> DraggableConstraint::listenerGroups()
     }
   }
   return result;
+}
+
+// A scroll constraint sits on its content box. Other draggables (a scroll
+// bar's thumb) have no content to pass gestures up from.
+Component* DraggableConstraintListenerGroup::scrollContent()
+{
+  if (m_constraint->is<ScrollConstraint>())
+  {
+    return m_constraint->parent();
+  }
+  return nullptr;
 }
 
 // Cancellation clears the phase before processEvent sees the release, so the

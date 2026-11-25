@@ -867,6 +867,10 @@ public:
   /// Whether an opaque hit that cannot scroll sits under position. Ends
   /// the walk: nothing behind it may take the event, as with hitOpaque.
   virtual bool occludesScroll(Vec2D position) { return false; }
+  /// Whether this is a scroll view whose content holds component. An opaque
+  /// hit there (a button in a list) still lets wheel and drag gestures
+  /// reach the view, as a page scrolls under the buttons on it.
+  virtual bool scrollViewContains(Component* component) { return false; }
   /// Whether a listener under position responds to presses of button.
   virtual bool listensToButtonAt(Vec2D position, PointerButton button)
   {

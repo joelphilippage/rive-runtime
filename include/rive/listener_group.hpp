@@ -90,6 +90,9 @@ public:
   /// answer; scroll dispatch uses it to find a target without walking
   /// listeners it can't drive.
   virtual DraggableProxy* scrollProxy() { return nullptr; }
+  /// The content box of the scroll view this group drives, or nullptr.
+  /// Opaque hits inside it don't keep wheel or drag gestures from it.
+  virtual Component* scrollContent() { return nullptr; }
 
   virtual ProcessEventResult processEvent(
       Component* component,
