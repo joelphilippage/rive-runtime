@@ -32,6 +32,11 @@ static VmaAllocator make_vma_allocator(
       .flags = VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT,
       .physicalDevice = physicalDevice,
       .device = device,
+      // VMA's default is 256 MB blocks. A phone's GPU memory is the app's
+      // RAM, and Rive needs far less: with 256 MB blocks Sippy Disco held
+      // 350 MB for 228 MB of allocations on a Pixel 10, enough to get the game
+      // killed for memory. Larger allocations still get blocks of their own.
+      .preferredLargeHeapBlockSize = 32ull * 1024 * 1024,
       .pVulkanFunctions = &vmaVulkanFunctions,
       .instance = instance,
       .vulkanApiVersion = apiVersion,
