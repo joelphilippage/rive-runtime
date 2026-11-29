@@ -49,6 +49,13 @@ public:
   float duration() { return 0; }
 #endif
   AudioFormat format() const;
+#ifdef WITH_RIVE_AUDIO
+  // Sippy Disco patch: swaps in the real file for a placeholder once a
+  // streamed asset (the web build's music) has downloaded. Sounds already
+  // playing keep reading the old bytes, so the old ones must outlive them
+  // (a placeholder in static memory does).
+  void replaceFileBytes(rive::SimpleArray<uint8_t> fileBytes);
+#endif
   const rive::Span<uint8_t> bytes() const
   {
 #ifdef WITH_RIVE_AUDIO

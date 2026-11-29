@@ -81,6 +81,19 @@ AudioSource::AudioSource(rive::SimpleArray<uint8_t> fileBytes)
     , m_ownedBytes(std::move(fileBytes))
 {}
 
+void AudioSource::replaceFileBytes(rive::SimpleArray<uint8_t> fileBytes)
+{
+  if (m_isBuffered)
+  {
+    return;
+  }
+  m_ownedBytes = std::move(fileBytes);
+  m_fileBytes = rive::Span<uint8_t>(m_ownedBytes.data(), m_ownedBytes.size());
+  m_channels = 0;
+  m_sampleRate = 0;
+  m_duration = -1.0f;
+}
+
 const rive::Span<float> AudioSource::bufferedSamples() const
 {
   assert(m_isBuffered);
