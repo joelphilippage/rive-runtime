@@ -52,6 +52,9 @@ end
 -- Windows host, so every os.target() gate below must yield to it. nnSdk
 -- ships no mmap family and no signal API, so the platform layer is ours.
 local isNx = _OPTIONS['_nx_platform'] ~= nil
+-- os.target() stays the host under --for_android too (an Android build on a
+-- Windows host), so the Windows gates below test this instead.
+local targetsWindows = os.target() == 'windows' and _OPTIONS['for_android'] == nil and not isNx
 if isNx then
     -- Console trap forensics: no debugger reaches the dev kit, so name the
     -- wasm frames when a call dies. Config defines so every TU agrees on
@@ -74,7 +77,7 @@ if
 then
     table.insert(wamrConfigDefines, 'WASM_ENABLE_PRELINKED_AOT=1')
 end
-if os.target() == 'windows' and not isNx then
+if targetsWindows then
     -- We link wamr statically; under clang's msvc mode wasm_export.h and
     -- wasm_c_api.h otherwise declare every API dllimport.
     table.insert(wamrConfigDefines, 'WASM_RUNTIME_API_EXTERN=')
@@ -189,7 +192,7 @@ do
     else
         -- Windows builds 'host' as x64 on any machine, as rive_build_config's
         -- target triple does.
-        isArm64 = os.target() ~= 'windows'
+        isArm64 = not targetsWindows
             and (machine == 'arm64' or machine == 'aarch64')
     end
     local isArm32 = forAndroid and archOption == 'arm'
@@ -226,10 +229,10 @@ do
         or archDir
             .. (
                 isArm32 and 'invokeNative_thumb_vfp.s'
-                or isArm64 and os.target() == 'windows' and not isNx
+                or isArm64 and targetsWindows
                     and 'invokeNative_mingw_aarch64_simd.s'
                 or isArm64 and 'invokeNative_aarch64_simd.s'
-                or os.target() == 'windows' and 'invokeNative_mingw_x64_simd.s'
+                or targetsWindows and 'invokeNative_mingw_x64_simd.s'
                 or 'invokeNative_em64_simd.s'
             )
     local aotReloc = isUniversal and 'wamr_universal_reloc.c'
@@ -273,7 +276,7 @@ do
         wamr .. '/core/iwasm/libraries/libc-wasi/**.c',
         platformPath .. '/*.c',
         -- Windows replaces the posix layer wholesale; win_atomic is C++.
-        (os.target() == 'windows' and not isNx)
+        targetsWindows
                 and (wamr .. '/core/shared/platform/windows/*.cpp')
             or (wamr .. '/core/shared/platform/common/posix/*.c'),
         wamr .. '/core/shared/platform/common/memory/*.c',
@@ -285,7 +288,7 @@ do
         -- Built with WAMR's own flags, so it checks the atomics its sources get.
         'wamr_atomics_guard.c',
     })
-    if os.target() == 'windows' and not isNx then
+    if targetsWindows then
         -- Linux perf-map support; leans on pid_t/getpid.
         removefiles({ wamr .. '/core/iwasm/aot/aot_perf_map.c' })
         -- msbuild hands the GAS shim to clang-cl as C, so assemble it with
